@@ -34,7 +34,7 @@ plugin.demo = new Actions({
                 try {
                     const appList = JSON.parse(stdout);
                     log.info('Parsed appList:', appList);
-                    plugin.sendToPropertyInspector(context, { event: 'appList', data: appList });
+                    plugin.sendToPropertyInspector({ event: 'appList', data: appList });
                 } catch (e) {
                     log.error('Failed to parse app list JSON', e);
                     log.error('Raw stdout was:', stdout);

@@ -1,32 +1,53 @@
 /// <reference path="../utils/common.js" />
 /// <reference path="../utils/action.js" />
 
+// Debug log function that writes to both console and UI
+function log(msg) {
+    console.log(msg);
+    const logDiv = document.getElementById('debugLog');
+    if (logDiv) {
+        const time = new Date().toLocaleTimeString();
+        logDiv.textContent += `\n[${time}] ${msg}`;
+        logDiv.scrollTop = logDiv.scrollHeight;
+    }
+}
+
 // $local 是否国际化
 // $back 是否自行决定回显时机
-// $dom 获取文档元素 - 不是动态的都写在这里面
+// $dom 获取文档元素 - MUST initialize $dom.main properly for action.js
 const $local = false, $back = false, $dom = {
-    main: $('.sdpi-wrapper'),
-    appSelect: '#appSelect',
-    refreshBtn: '#refreshBtn'
+    // IMPORTANT: $dom.main MUST be set immediately because action.js uses it!
+    main: document.querySelector('.sdpi-wrapper') || document.body,
+    appSelect: null,
+    refreshBtn: null
 };
 
+let piInitialized = false;
+
 const $propEvent = {
-    didReceiveGlobalSettings({ settings }) {
+    didReceiveGlobalSettings(payload) {
+        log('[didReceiveGlobalSettings] ' + JSON.stringify(payload));
     },
-    didReceiveSettings(data) {
-        console.log('[PI] didReceiveSettings:', data);
-        const settings = data.payload.settings || {};
-        if (settings.selectedAppPid) {
-            console.log('[PI] Restoring selection:', settings.selectedAppPid);
-            // We'll update the selection when the list loads, or if it's already loaded
-            $($dom.appSelect).val(settings.selectedAppPid);
+    didReceiveSettings(payload) {
+        log('[didReceiveSettings] ' + JSON.stringify(payload));
+        const settings = payload.settings || {};
+
+        // Initialize PI on first settings receive (WebSocket is ready)
+        if (!piInitialized) {
+            log('First didReceiveSettings - initializing PI...');
+            piInitialized = true;
+            initPI();
+        }
+
+        if (settings.selectedAppPid && $dom.appSelect) {
+            log('Restoring selection: ' + settings.selectedAppPid);
+            $dom.appSelect.value = settings.selectedAppPid;
         }
     },
-    sendToPropertyInspector(data) {
-        console.log('[PI] sendToPropertyInspector:', data);
-        const payload = data.payload;
+    sendToPropertyInspector(payload) {
+        log('[sendToPropertyInspector] ' + JSON.stringify(payload));
         if (payload.event === 'appList') {
-            console.log('[PI] Received appList:', payload.data);
+            log('Received appList with ' + (payload.data ? payload.data.length : 0) + ' items');
             updateAppList(payload.data);
         }
     }
@@ -34,51 +55,121 @@ const $propEvent = {
 
 let currentSettings = {};
 
-// Initialization
-$(document).ready(() => {
-    // Request app list on load
-    console.log('[PI] Requesting app list...');
-    sendToPlugin({ event: 'getAppList' });
+// Log script load
+log('index.js loaded');
+log('$dom.main = ' + ($dom.main ? 'OK' : 'NULL'));
+
+function initPI() {
+    log('initPI() called');
+
+    // Get DOM elements using native selectors
+    $dom.appSelect = document.getElementById('appSelect');
+    $dom.refreshBtn = document.getElementById('refreshBtn');
+
+    if (!$dom.appSelect) {
+        log('ERROR: appSelect not found!');
+        return;
+    }
+    if (!$dom.refreshBtn) {
+        log('ERROR: refreshBtn not found!');
+        return;
+    }
+
+    log('DOM elements found OK');
+
+    // Check WebSocket status
+    if (typeof $websocket === 'undefined') {
+        log('ERROR: $websocket is undefined!');
+        return;
+    }
+    if (!$websocket) {
+        log('ERROR: $websocket is null/falsy!');
+        return;
+    }
+
+    log('WebSocket ready, readyState: ' + $websocket.readyState);
+
+    // Request app list
+    log('Sending getAppList request...');
+    try {
+        $websocket.sendToPlugin({ event: 'getAppList' });
+        log('getAppList sent successfully');
+    } catch (e) {
+        log('ERROR sending getAppList: ' + e.message);
+    }
 
     // Refresh button handler
-    $($dom.refreshBtn).on('click', () => {
-        console.log('[PI] Refresh clicked');
-        sendToPlugin({ event: 'getAppList' });
+    $dom.refreshBtn.addEventListener('click', () => {
+        log('Refresh button clicked');
+        if ($websocket) {
+            $websocket.sendToPlugin({ event: 'getAppList' });
+            log('getAppList sent via refresh');
+        }
     });
 
     // Select change handler
-    $($dom.appSelect).on('change', function () {
-        const pid = $(this).val();
-        const name = $(this).find('option:selected').text();
-        console.log('[PI] Selection changed:', pid, name);
+    $dom.appSelect.addEventListener('change', function () {
+        const pid = this.value;
+        const name = this.options[this.selectedIndex].text;
+        log('Selection changed: pid=' + pid + ', name=' + name);
         const settings = {
             selectedAppPid: pid,
             selectedAppName: name
         };
         currentSettings = settings;
-        setSettings(settings); // Send to plugin to save
+        if ($websocket) {
+            $websocket.saveData(settings);
+            log('Settings saved');
+        }
     });
-});
+
+    log('initPI() complete');
+}
 
 function updateAppList(appList) {
-    console.log('[PI] Updating dropdown with:', appList);
-    const $select = $($dom.appSelect);
-    const currentVal = $select.val() || (currentSettings && currentSettings.selectedAppPid);
+    log('updateAppList() called with: ' + JSON.stringify(appList));
 
-    $select.empty();
-    $select.append('<option value="">Select an App...</option>');
+    if (!$dom.appSelect) {
+        $dom.appSelect = document.getElementById('appSelect');
+        if (!$dom.appSelect) {
+            log('ERROR: appSelect still not found!');
+            return;
+        }
+    }
+
+    const currentVal = $dom.appSelect.value || (currentSettings && currentSettings.selectedAppPid);
+    log('Current value: ' + currentVal);
+
+    // Clear existing options
+    $dom.appSelect.innerHTML = '<option value="">Select an App...</option>';
 
     if (appList && Array.isArray(appList)) {
-        appList.forEach(app => {
-            console.log('[PI] Adding app option:', app);
-            $select.append(`<option value="${app.pid}">${app.title || app.name} (${app.name})</option>`);
+        log('Adding ' + appList.length + ' options...');
+        appList.forEach((app, i) => {
+            const option = document.createElement('option');
+            option.value = app.pid;
+            option.textContent = `${app.title || app.name} (${app.name})`;
+            $dom.appSelect.appendChild(option);
+            log('  [' + i + '] pid=' + app.pid + ', name=' + app.name);
         });
     } else {
-        console.warn('[PI] appList is not an array:', appList);
+        log('WARNING: appList is not an array: ' + typeof appList);
     }
 
     if (currentVal) {
-        console.log('[PI] Re-selecting value:', currentVal);
-        $select.val(currentVal);
+        log('Re-selecting: ' + currentVal);
+        $dom.appSelect.value = currentVal;
     }
+
+    log('updateAppList() complete');
 }
+
+// Also log when the page is ready
+document.addEventListener('DOMContentLoaded', () => {
+    log('DOMContentLoaded fired');
+    // Re-check $dom.main in case it was null before
+    if (!$dom.main || $dom.main === document.body) {
+        $dom.main = document.querySelector('.sdpi-wrapper') || document.body;
+        log('$dom.main re-initialized: ' + ($dom.main ? 'OK' : 'NULL'));
+    }
+});
