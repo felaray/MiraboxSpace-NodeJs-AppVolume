@@ -110,11 +110,14 @@ function initPI() {
     // Select change handler
     $dom.appSelect.addEventListener('change', function () {
         const pid = this.value;
-        const name = this.options[this.selectedIndex].text;
-        log('Selection changed: pid=' + pid + ', name=' + name);
+        const selectedOption = this.options[this.selectedIndex];
+        const displayName = selectedOption.text;
+        const processName = selectedOption.dataset.processName || '';
+        log('Selection changed: pid=' + pid + ', displayName=' + displayName + ', processName=' + processName);
         const settings = {
             selectedAppPid: pid,
-            selectedAppName: name
+            selectedAppName: displayName,
+            selectedProcessName: processName  // This persists across app restarts!
         };
         currentSettings = settings;
         if ($websocket) {
@@ -149,6 +152,7 @@ function updateAppList(appList) {
             const option = document.createElement('option');
             option.value = app.pid;
             option.textContent = `${app.title || app.name} (${app.name})`;
+            option.dataset.processName = app.name;  // Store process name for persistence
             $dom.appSelect.appendChild(option);
             log('  [' + i + '] pid=' + app.pid + ', name=' + app.name);
         });

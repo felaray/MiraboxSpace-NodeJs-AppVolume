@@ -1,6 +1,7 @@
 param(
     [string]$Command = "list",
     [int]$TargetPid,
+    [string]$ProcessName,
     [switch]$Grayscale
 )
 
@@ -351,6 +352,79 @@ namespace AudioControl {
 
             return list;
         }
+        
+        // Find PID by process name from active audio sessions
+        public static int GetPidByName(string processName) {
+            try {
+                var devEnum = new MMDeviceEnumerator() as IMMDeviceEnumerator;
+                if (devEnum == null) return -1;
+
+                IMMDevice device;
+                int hr = devEnum.GetDefaultAudioEndpoint(0, 0, out device);
+                if (hr != 0 || device == null) hr = devEnum.GetDefaultAudioEndpoint(0, 1, out device);
+                if (device == null) return -1;
+
+                object mgrObj;
+                Guid IID = typeof(IAudioSessionManager2).GUID;
+                hr = device.Activate(ref IID, 0, IntPtr.Zero, out mgrObj);
+                if (hr != 0 || mgrObj == null) {
+                    Marshal.ReleaseComObject(device);
+                    return -1;
+                }
+
+                var mgr = mgrObj as IAudioSessionManager2;
+                IAudioSessionEnumerator sessions;
+                hr = mgr.GetSessionEnumerator(out sessions);
+                if (hr != 0 || sessions == null) {
+                    Marshal.ReleaseComObject(mgr);
+                    Marshal.ReleaseComObject(device);
+                    return -1;
+                }
+
+                int count;
+                sessions.GetCount(out count);
+                int foundPid = -1;
+
+                for (int i = 0; i < count; i++) {
+                    IAudioSessionControl ctl;
+                    sessions.GetSession(i, out ctl);
+                    if (ctl == null) continue;
+
+                    var ctl2 = ctl as IAudioSessionControl2;
+                    if (ctl2 == null) {
+                        Marshal.ReleaseComObject(ctl);
+                        continue;
+                    }
+
+                    uint pid;
+                    ctl2.GetProcessId(out pid);
+                    if (pid == 0) {
+                        Marshal.ReleaseComObject(ctl2);
+                        Marshal.ReleaseComObject(ctl);
+                        continue;
+                    }
+
+                    try {
+                        var proc = System.Diagnostics.Process.GetProcessById((int)pid);
+                        if (proc != null && proc.ProcessName.Equals(processName, StringComparison.OrdinalIgnoreCase)) {
+                            foundPid = (int)pid;
+                            Marshal.ReleaseComObject(ctl2);
+                            Marshal.ReleaseComObject(ctl);
+                            break;
+                        }
+                    } catch { }
+
+                    Marshal.ReleaseComObject(ctl2);
+                    Marshal.ReleaseComObject(ctl);
+                }
+
+                Marshal.ReleaseComObject(sessions);
+                Marshal.ReleaseComObject(mgr);
+                Marshal.ReleaseComObject(device);
+                Marshal.ReleaseComObject(devEnum);
+                return foundPid;
+            } catch { return -1; }
+        }
 
         public static void ToggleMute(int pid) {
             try {
@@ -573,4 +647,9 @@ elseif ($Command -eq "geticon") {
         Write-Output $base64
     }
 }
-
+elseif ($Command -eq "getpid") {
+    if ($ProcessName) {
+        $foundPid = [AudioControl.AudioUtils]::GetPidByName($ProcessName)
+        Write-Output $foundPid
+    }
+}
