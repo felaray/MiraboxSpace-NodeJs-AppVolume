@@ -7,8 +7,42 @@ $code = @"
 using System;
 using System.Runtime.InteropServices;
 using System.Collections.Generic;
+using System.Drawing;
+using System.IO;
+using System.Text;
 
 namespace AudioControl {
+
+    // ------------------ Native API for QueryFullProcessImageName ------------------
+    
+    public static class NativeMethods {
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern IntPtr OpenProcess(uint dwDesiredAccess, bool bInheritHandle, int dwProcessId);
+        
+        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        public static extern bool QueryFullProcessImageName(IntPtr hProcess, uint dwFlags, StringBuilder lpExeName, ref uint lpdwSize);
+        
+        [DllImport("kernel32.dll")]
+        public static extern bool CloseHandle(IntPtr hObject);
+        
+        public const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
+        
+        public static string GetProcessPath(int pid) {
+            IntPtr handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+            if (handle == IntPtr.Zero) return null;
+            
+            try {
+                StringBuilder sb = new StringBuilder(1024);
+                uint size = 1024;
+                if (QueryFullProcessImageName(handle, 0, sb, ref size)) {
+                    return sb.ToString();
+                }
+            } finally {
+                CloseHandle(handle);
+            }
+            return null;
+        }
+    }
 
     // ------------------ CoreAudio Interfaces ------------------
 
@@ -144,39 +178,25 @@ namespace AudioControl {
 
             try {
                 var devEnum = new MMDeviceEnumerator() as IMMDeviceEnumerator;
-                if (devEnum == null) {
-                    Console.Error.WriteLine("Error: devEnum is null");
-                    return list;
-                }
+                if (devEnum == null) return list;
 
                 IMMDevice device;
                 int hr = devEnum.GetDefaultAudioEndpoint(0, 0, out device);
-                if (hr != 0 || device == null) {
-                    Console.Error.WriteLine("Debug: Console endpoint failed (hr=" + hr + "), trying Multimedia");
-                    hr = devEnum.GetDefaultAudioEndpoint(0, 1, out device);
-                }
-                
-                if (device == null) {
-                    Console.Error.WriteLine("Error: device is null after fallback");
-                    return list;
-                }
+                if (hr != 0 || device == null) hr = devEnum.GetDefaultAudioEndpoint(0, 1, out device);
+                if (device == null) return list;
 
                 object mgrObj;
                 Guid IID = typeof(IAudioSessionManager2).GUID;
                 hr = device.Activate(ref IID, 0, IntPtr.Zero, out mgrObj);
-                
                 if (hr != 0 || mgrObj == null) {
-                    Console.Error.WriteLine("Error: Activate failed hr=" + hr);
                     Marshal.ReleaseComObject(device);
                     return list;
                 }
 
                 var mgr = mgrObj as IAudioSessionManager2;
-
                 IAudioSessionEnumerator sessions;
                 hr = mgr.GetSessionEnumerator(out sessions);
                 if (hr != 0 || sessions == null) {
-                    Console.Error.WriteLine("Error: GetSessionEnumerator failed hr=" + hr);
                     Marshal.ReleaseComObject(mgr);
                     Marshal.ReleaseComObject(device);
                     return list;
@@ -184,7 +204,6 @@ namespace AudioControl {
 
                 int count;
                 sessions.GetCount(out count);
-                Console.Error.WriteLine("Debug: Session count = " + count);
 
                 for (int i = 0; i < count; i++) {
                     IAudioSessionControl ctl;
@@ -199,7 +218,6 @@ namespace AudioControl {
 
                     uint pid;
                     ctl2.GetProcessId(out pid);
-
                     if (pid == 0) {
                         Marshal.ReleaseComObject(ctl2);
                         Marshal.ReleaseComObject(ctl);
@@ -208,9 +226,7 @@ namespace AudioControl {
 
                     float peak = 0;
                     var meter = ctl as IAudioMeterInformation;
-                    if (meter != null) {
-                        meter.GetPeakValue(out peak);
-                    }
+                    if (meter != null) meter.GetPeakValue(out peak);
 
                     try {
                         var proc = System.Diagnostics.Process.GetProcessById((int)pid);
@@ -232,10 +248,7 @@ namespace AudioControl {
                 Marshal.ReleaseComObject(mgr);
                 Marshal.ReleaseComObject(device);
                 Marshal.ReleaseComObject(devEnum);
-
-            } catch (Exception ex) {
-                Console.Error.WriteLine("Exception: " + ex.ToString());
-            }
+            } catch { }
 
             return list;
         }
@@ -247,9 +260,7 @@ namespace AudioControl {
 
                 IMMDevice device;
                 int hr = devEnum.GetDefaultAudioEndpoint(0, 0, out device);
-                if (hr != 0 || device == null) {
-                    hr = devEnum.GetDefaultAudioEndpoint(0, 1, out device);
-                }
+                if (hr != 0 || device == null) hr = devEnum.GetDefaultAudioEndpoint(0, 1, out device);
                 if (device == null) return;
 
                 object mgrObj;
@@ -261,7 +272,6 @@ namespace AudioControl {
                 }
 
                 var mgr = mgrObj as IAudioSessionManager2;
-
                 IAudioSessionEnumerator sessions;
                 hr = mgr.GetSessionEnumerator(out sessions);
                 if (hr != 0 || sessions == null) {
@@ -272,7 +282,6 @@ namespace AudioControl {
 
                 int count;
                 sessions.GetCount(out count);
-
                 Guid empty = Guid.Empty;
 
                 for (int i = 0; i < count; i++) {
@@ -284,7 +293,6 @@ namespace AudioControl {
                     if (ctl2 != null) {
                         uint spid;
                         ctl2.GetProcessId(out spid);
-
                         if (spid == pid) {
                             var vol = ctl as ISimpleAudioVolume;
                             if (vol != null) {
@@ -302,14 +310,49 @@ namespace AudioControl {
                 Marshal.ReleaseComObject(mgr);
                 Marshal.ReleaseComObject(device);
                 Marshal.ReleaseComObject(devEnum);
-
             } catch { }
+        }
+        
+        public static string GetIconBase64(int pid) {
+            try {
+                // Try QueryFullProcessImageName first (works for elevated processes)
+                string exePath = NativeMethods.GetProcessPath(pid);
+                
+                // Fallback to Process.MainModule
+                if (string.IsNullOrEmpty(exePath)) {
+                    try {
+                        var proc = System.Diagnostics.Process.GetProcessById(pid);
+                        exePath = proc.MainModule.FileName;
+                    } catch { }
+                }
+                
+                if (string.IsNullOrEmpty(exePath) || !File.Exists(exePath)) {
+                    return "";
+                }
+                
+                Icon icon = Icon.ExtractAssociatedIcon(exePath);
+                if (icon == null) return "";
+                
+                using (Bitmap bmp = icon.ToBitmap())
+                using (Bitmap resized = new Bitmap(72, 72))
+                using (Graphics g = Graphics.FromImage(resized)) {
+                    g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
+                    g.DrawImage(bmp, 0, 0, 72, 72);
+                    
+                    using (MemoryStream ms = new MemoryStream()) {
+                        resized.Save(ms, System.Drawing.Imaging.ImageFormat.Png);
+                        return "data:image/png;base64," + Convert.ToBase64String(ms.ToArray());
+                    }
+                }
+            } catch {
+                return "";
+            }
         }
     }
 }
 "@
 
-Add-Type -TypeDefinition $code -Language CSharp
+Add-Type -TypeDefinition $code -Language CSharp -ReferencedAssemblies System.Drawing
 
 # Main logic
 if ($Command -eq "list") {
@@ -322,5 +365,11 @@ elseif ($Command -eq "toggle") {
     if ($TargetPid -gt 0) {
         [AudioControl.AudioUtils]::ToggleMute($TargetPid)
         Write-Output "Toggled mute for PID $TargetPid"
+    }
+}
+elseif ($Command -eq "geticon") {
+    if ($TargetPid -gt 0) {
+        $base64 = [AudioControl.AudioUtils]::GetIconBase64($TargetPid)
+        Write-Output $base64
     }
 }

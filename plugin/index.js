@@ -13,12 +13,29 @@ plugin.demo = new Actions({
     default: {},
     async _willAppear({ context, payload }) {
         log.info("demo: willAppear", context);
+        // Load icon if there's a saved app selection
+        const settings = payload.settings || {};
+        if (settings.selectedAppPid) {
+            fetchAndSetIcon(context, settings.selectedAppPid);
+        }
     },
     _willDisappear({ context }) {
         log.info('willDisAppear', context)
     },
     _propertyInspectorDidAppear({ context }) {
     },
+
+    // Called when settings change (e.g., user selects a new app)
+    _didReceiveSettings({ context, payload }) {
+        const settings = payload.settings || {};
+        log.info('didReceiveSettings for context:', context, 'settings:', settings);
+
+        // When user selects an app, update the icon
+        if (settings.selectedAppPid) {
+            fetchAndSetIcon(context, settings.selectedAppPid);
+        }
+    },
+
     sendToPlugin({ payload, context }) {
         log.info('sendToPlugin received:', payload);
         if (payload.event === 'getAppList') {
@@ -60,9 +77,31 @@ plugin.demo = new Actions({
                 return;
             }
             log.info(`Toggle output: ${stdout}`);
-            // Optional: You could update the title/icon state here if you wanted to reflect mute state
         });
     },
     dialDown({ context, payload }) { },
     dialRotate({ context, payload }) { }
 });
+
+// Helper function to fetch app icon and set it on the button
+function fetchAndSetIcon(context, pid) {
+    if (!pid) return;
+
+    log.info(`Fetching icon for PID ${pid}`);
+    const command = `powershell -ExecutionPolicy Bypass -File "${scriptPath}" -Command geticon -TargetPid ${pid}`;
+
+    exec(command, { encoding: 'utf8', maxBuffer: 1024 * 1024 * 5 }, (error, stdout, stderr) => {
+        if (error) {
+            log.error(`geticon error: ${error}`);
+            return;
+        }
+
+        const iconData = stdout.trim();
+        if (iconData && iconData.startsWith('data:image/png;base64,')) {
+            log.info(`Got icon for PID ${pid}, length: ${iconData.length}`);
+            plugin.setImage(context, iconData);
+        } else {
+            log.info(`No icon returned for PID ${pid}`);
+        }
+    });
+}
