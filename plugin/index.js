@@ -5,8 +5,9 @@ const path = require('path');
 const plugin = new Plugins('demo');
 const scriptPath = path.join(__dirname, 'scripts', 'AudioControl.ps1');
 
-// Store mute state per context
+// Store mute state and settings per context
 const muteStates = {};
+const contextSettings = {};  // Cache settings for merging
 
 plugin.didReceiveGlobalSettings = ({ payload: { settings } }) => {
     log.info('didReceiveGlobalSettings', settings);
@@ -18,18 +19,22 @@ plugin.demo = new Actions({
         log.info("demo: willAppear", context);
         const settings = payload.settings || {};
 
+        // Cache settings for this context
+        contextSettings[context] = { ...settings };
+
         // Use process name to find current PID (handles app restarts)
         if (settings.selectedProcessName) {
             log.info(`Looking up PID for process: ${settings.selectedProcessName}`);
-            findPidAndUpdateIcon(context, settings.selectedProcessName);
+            findPidAndUpdateIcon(context, settings);
         } else if (settings.selectedAppPid) {
             // Fallback to saved PID for backward compatibility
-            checkMuteAndUpdateIcon(context, settings.selectedAppPid);
+            checkMuteAndUpdateIcon(context, settings.selectedAppPid, settings);
         }
     },
     _willDisappear({ context }) {
         log.info('willDisAppear', context);
         delete muteStates[context];
+        delete contextSettings[context];
     },
     _propertyInspectorDidAppear({ context }) {
     },
@@ -39,11 +44,14 @@ plugin.demo = new Actions({
         const settings = payload.settings || {};
         log.info('didReceiveSettings for context:', context, 'settings:', settings);
 
+        // Update cached settings
+        contextSettings[context] = { ...settings };
+
         // When user selects an app, use process name for lookup
         if (settings.selectedProcessName) {
-            findPidAndUpdateIcon(context, settings.selectedProcessName);
+            findPidAndUpdateIcon(context, settings);
         } else if (settings.selectedAppPid) {
-            checkMuteAndUpdateIcon(context, settings.selectedAppPid);
+            checkMuteAndUpdateIcon(context, settings.selectedAppPid, settings);
         }
     },
 
@@ -74,9 +82,11 @@ plugin.demo = new Actions({
         log.info('keyUp', context);
         const settings = payload.settings || {};
 
+        // Update cached settings
+        contextSettings[context] = { ...settings };
+
         // Try to get current PID using process name first
         const processName = settings.selectedProcessName;
-        let pid = settings.selectedAppPid;
 
         if (processName) {
             // Get current PID by process name, then toggle
@@ -84,7 +94,7 @@ plugin.demo = new Actions({
             exec(command, { encoding: 'utf8' }, (error, stdout, stderr) => {
                 if (error) {
                     log.error(`getpid error: ${error}`);
-                    plugin.setTitle(context, "Not Running");
+                    showNotRunning(context, settings);
                     return;
                 }
 
@@ -93,15 +103,9 @@ plugin.demo = new Actions({
                     toggleMuteWithPid(context, currentPid);
                 } else {
                     log.info(`Process ${processName} is not running`);
-                    plugin.setTitle(context, "Not Running");
-                    // Show grayscale icon
-                    if (pid) {
-                        fetchAndSetIcon(context, pid, true);
-                    }
+                    showNotRunning(context, settings);
                 }
             });
-        } else if (pid) {
-            toggleMuteWithPid(context, pid);
         } else {
             plugin.setTitle(context, "No App");
         }
@@ -109,6 +113,24 @@ plugin.demo = new Actions({
     dialDown({ context, payload }) { },
     dialRotate({ context, payload }) { }
 });
+
+// Save settings with merge (preserves existing settings)
+function saveSettings(context, newSettings) {
+    const existing = contextSettings[context] || {};
+    const merged = { ...existing, ...newSettings };
+    contextSettings[context] = merged;
+    log.info('Saving merged settings:', Object.keys(merged));
+    plugin.setSettings(context, merged);
+}
+
+// Show "Not Running" with grayscale cached icon
+function showNotRunning(context, settings) {
+    plugin.setTitle(context, "Not Running");
+    if (settings.cachedIconGrayscale) {
+        log.info('Using cached grayscale icon');
+        plugin.setImage(context, settings.cachedIconGrayscale);
+    }
+}
 
 // Toggle mute using a specific PID
 function toggleMuteWithPid(context, pid) {
@@ -130,13 +152,14 @@ function toggleMuteWithPid(context, pid) {
         // Clear title
         plugin.setTitle(context, "");
 
-        // Update icon based on mute status
-        fetchAndSetIcon(context, pid, isMuted);
+        // Update icon based on mute status (and cache it)
+        fetchAndSetIcon(context, pid, isMuted, true);
     });
 }
 
 // Find PID by process name and update icon
-function findPidAndUpdateIcon(context, processName) {
+function findPidAndUpdateIcon(context, settings) {
+    const processName = settings.selectedProcessName;
     if (!processName) return;
 
     log.info(`Finding PID for process: ${processName}`);
@@ -145,24 +168,23 @@ function findPidAndUpdateIcon(context, processName) {
     exec(command, { encoding: 'utf8' }, (error, stdout, stderr) => {
         if (error) {
             log.error(`getpid error: ${error}`);
-            plugin.setTitle(context, "Not Running");
+            showNotRunning(context, settings);
             return;
         }
 
         const pid = parseInt(stdout.trim());
         if (pid > 0) {
             log.info(`Found PID ${pid} for process ${processName}`);
-            checkMuteAndUpdateIcon(context, pid);
+            checkMuteAndUpdateIcon(context, pid, settings);
         } else {
             log.info(`Process ${processName} is not running (pid: ${pid})`);
-            plugin.setTitle(context, "Not Running");
-            // We can't show the icon if the app isn't running and we don't have a cached icon
+            showNotRunning(context, settings);
         }
     });
 }
 
 // Check mute status and update icon accordingly
-function checkMuteAndUpdateIcon(context, pid) {
+function checkMuteAndUpdateIcon(context, pid, settings) {
     if (!pid) return;
 
     log.info(`Checking mute status for PID ${pid}`);
@@ -171,8 +193,8 @@ function checkMuteAndUpdateIcon(context, pid) {
     exec(command, { encoding: 'utf8' }, (error, stdout, stderr) => {
         if (error) {
             log.error(`getmute error: ${error}`);
-            // If error (app might not be running), show grayscale
-            fetchAndSetIcon(context, pid, true);
+            // App might not be running
+            showNotRunning(context, settings);
             return;
         }
 
@@ -185,18 +207,18 @@ function checkMuteAndUpdateIcon(context, pid) {
         // Clear any "Not Running" title
         plugin.setTitle(context, "");
 
-        // Fetch and set icon based on mute status
-        fetchAndSetIcon(context, pid, isMuted);
+        // Fetch and set icon based on mute status, save to settings
+        fetchAndSetIcon(context, pid, isMuted, true);
     });
 }
 
 // Helper function to fetch app icon and set it on the button
-function fetchAndSetIcon(context, pid, grayscale = false) {
+function fetchAndSetIcon(context, pid, grayscale = false, saveToSettings = false) {
     if (!pid) return;
 
-    log.info(`Fetching icon for PID ${pid}, grayscale: ${grayscale}`);
+    log.info(`Fetching icon for PID ${pid}, grayscale: ${grayscale}, saveToSettings: ${saveToSettings}`);
 
-    // Build command with optional grayscale flag
+    // Fetch the appropriate version
     let command = `powershell -ExecutionPolicy Bypass -File "${scriptPath}" -Command geticon -TargetPid ${pid}`;
     if (grayscale) {
         command += ' -Grayscale';
@@ -211,9 +233,56 @@ function fetchAndSetIcon(context, pid, grayscale = false) {
         const iconData = stdout.trim();
         if (iconData && iconData.startsWith('data:image/png;base64,')) {
             log.info(`Got icon for PID ${pid}, length: ${iconData.length}, grayscale: ${grayscale}`);
+
+            // Display the icon
             plugin.setImage(context, iconData);
+
+            // Cache both versions if saveToSettings is true
+            if (saveToSettings) {
+                if (grayscale) {
+                    // We got grayscale, save it and also fetch color for caching
+                    log.info('Saving grayscale icon to settings');
+                    saveSettings(context, { cachedIconGrayscale: iconData });
+                    fetchColorForCache(context, pid);
+                } else {
+                    // We got color, save it and also fetch grayscale for caching
+                    log.info('Saving color icon to settings');
+                    saveSettings(context, { cachedIconBase64: iconData });
+                    fetchGrayscaleForCache(context, pid);
+                }
+            }
         } else {
             log.info(`No icon returned for PID ${pid}`);
+        }
+    });
+}
+
+// Fetch color icon for caching (don't display it)
+function fetchColorForCache(context, pid) {
+    const command = `powershell -ExecutionPolicy Bypass -File "${scriptPath}" -Command geticon -TargetPid ${pid}`;
+
+    exec(command, { encoding: 'utf8', maxBuffer: 1024 * 1024 * 5 }, (error, stdout, stderr) => {
+        if (error) return;
+
+        const iconData = stdout.trim();
+        if (iconData && iconData.startsWith('data:image/png;base64,')) {
+            log.info('Caching color icon');
+            saveSettings(context, { cachedIconBase64: iconData });
+        }
+    });
+}
+
+// Fetch grayscale icon for caching (don't display it)
+function fetchGrayscaleForCache(context, pid) {
+    const command = `powershell -ExecutionPolicy Bypass -File "${scriptPath}" -Command geticon -TargetPid ${pid} -Grayscale`;
+
+    exec(command, { encoding: 'utf8', maxBuffer: 1024 * 1024 * 5 }, (error, stdout, stderr) => {
+        if (error) return;
+
+        const iconData = stdout.trim();
+        if (iconData && iconData.startsWith('data:image/png;base64,')) {
+            log.info('Caching grayscale icon');
+            saveSettings(context, { cachedIconGrayscale: iconData });
         }
     });
 }
