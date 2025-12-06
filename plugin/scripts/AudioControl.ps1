@@ -1,6 +1,7 @@
 param(
     [string]$Command = "list",
-    [int]$TargetPid
+    [int]$TargetPid,
+    [switch]$Grayscale
 )
 
 $code = @"
@@ -411,7 +412,69 @@ namespace AudioControl {
             } catch { }
         }
         
-        public static string GetIconBase64(int pid) {
+        public static bool GetMuteStatus(int pid) {
+            try {
+                var devEnum = new MMDeviceEnumerator() as IMMDeviceEnumerator;
+                if (devEnum == null) return false;
+
+                IMMDevice device;
+                int hr = devEnum.GetDefaultAudioEndpoint(0, 0, out device);
+                if (hr != 0 || device == null) hr = devEnum.GetDefaultAudioEndpoint(0, 1, out device);
+                if (device == null) return false;
+
+                object mgrObj;
+                Guid IID = typeof(IAudioSessionManager2).GUID;
+                hr = device.Activate(ref IID, 0, IntPtr.Zero, out mgrObj);
+                if (hr != 0 || mgrObj == null) {
+                    Marshal.ReleaseComObject(device);
+                    return false;
+                }
+
+                var mgr = mgrObj as IAudioSessionManager2;
+                IAudioSessionEnumerator sessions;
+                hr = mgr.GetSessionEnumerator(out sessions);
+                if (hr != 0 || sessions == null) {
+                    Marshal.ReleaseComObject(mgr);
+                    Marshal.ReleaseComObject(device);
+                    return false;
+                }
+
+                int count;
+                sessions.GetCount(out count);
+                bool muted = false;
+
+                for (int i = 0; i < count; i++) {
+                    IAudioSessionControl ctl;
+                    sessions.GetSession(i, out ctl);
+                    if (ctl == null) continue;
+
+                    var ctl2 = ctl as IAudioSessionControl2;
+                    if (ctl2 != null) {
+                        uint spid;
+                        ctl2.GetProcessId(out spid);
+                        if (spid == pid) {
+                            var vol = ctl as ISimpleAudioVolume;
+                            if (vol != null) {
+                                vol.GetMute(out muted);
+                            }
+                            Marshal.ReleaseComObject(ctl2);
+                            Marshal.ReleaseComObject(ctl);
+                            break;
+                        }
+                        Marshal.ReleaseComObject(ctl2);
+                    }
+                    Marshal.ReleaseComObject(ctl);
+                }
+
+                Marshal.ReleaseComObject(sessions);
+                Marshal.ReleaseComObject(mgr);
+                Marshal.ReleaseComObject(device);
+                Marshal.ReleaseComObject(devEnum);
+                return muted;
+            } catch { return false; }
+        }
+        
+        public static string GetIconBase64(int pid, bool grayscale = false) {
             try {
                 // Get executable path using QueryFullProcessImageName
                 string exePath = NativeMethods.GetProcessPath(pid);
@@ -432,7 +495,6 @@ namespace AudioControl {
                 if (icon == null) return "";
                 
                 using (Bitmap bmp = icon.ToBitmap()) {
-                    // If icon is already large enough, just resize to 144x144
                     int targetSize = 144;
                     
                     using (Bitmap resized = new Bitmap(targetSize, targetSize))
@@ -443,8 +505,33 @@ namespace AudioControl {
                         g.CompositingQuality = System.Drawing.Drawing2D.CompositingQuality.HighQuality;
                         g.DrawImage(bmp, 0, 0, targetSize, targetSize);
                         
+                        Bitmap finalImage = resized;
+                        
+                        // Convert to grayscale if requested
+                        if (grayscale) {
+                            finalImage = new Bitmap(targetSize, targetSize);
+                            using (Graphics gGray = Graphics.FromImage(finalImage)) {
+                                // Grayscale color matrix
+                                var colorMatrix = new System.Drawing.Imaging.ColorMatrix(
+                                    new float[][] {
+                                        new float[] {0.3f, 0.3f, 0.3f, 0, 0},
+                                        new float[] {0.59f, 0.59f, 0.59f, 0, 0},
+                                        new float[] {0.11f, 0.11f, 0.11f, 0, 0},
+                                        new float[] {0, 0, 0, 1, 0},
+                                        new float[] {0, 0, 0, 0, 1}
+                                    });
+                                var attributes = new System.Drawing.Imaging.ImageAttributes();
+                                attributes.SetColorMatrix(colorMatrix);
+                                gGray.DrawImage(resized, 
+                                    new Rectangle(0, 0, targetSize, targetSize),
+                                    0, 0, targetSize, targetSize,
+                                    GraphicsUnit.Pixel, attributes);
+                            }
+                        }
+                        
                         using (MemoryStream ms = new MemoryStream()) {
-                            resized.Save(ms, System.Drawing.Imaging.ImageFormat.Png);
+                            finalImage.Save(ms, System.Drawing.Imaging.ImageFormat.Png);
+                            if (grayscale && finalImage != resized) finalImage.Dispose();
                             return "data:image/png;base64," + Convert.ToBase64String(ms.ToArray());
                         }
                     }
@@ -469,12 +556,21 @@ if ($Command -eq "list") {
 elseif ($Command -eq "toggle") {
     if ($TargetPid -gt 0) {
         [AudioControl.AudioUtils]::ToggleMute($TargetPid)
-        Write-Output "Toggled mute for PID $TargetPid"
+        # Return new mute status after toggle
+        $muted = [AudioControl.AudioUtils]::GetMuteStatus($TargetPid)
+        Write-Output $muted
+    }
+}
+elseif ($Command -eq "getmute") {
+    if ($TargetPid -gt 0) {
+        $muted = [AudioControl.AudioUtils]::GetMuteStatus($TargetPid)
+        Write-Output $muted
     }
 }
 elseif ($Command -eq "geticon") {
     if ($TargetPid -gt 0) {
-        $base64 = [AudioControl.AudioUtils]::GetIconBase64($TargetPid)
+        $base64 = [AudioControl.AudioUtils]::GetIconBase64($TargetPid, $Grayscale)
         Write-Output $base64
     }
 }
+
