@@ -13,7 +13,7 @@ using System.Text;
 
 namespace AudioControl {
 
-    // ------------------ Native API for QueryFullProcessImageName ------------------
+    // ------------------ Native API ------------------
     
     public static class NativeMethods {
         [DllImport("kernel32.dll", SetLastError = true)]
@@ -25,7 +25,67 @@ namespace AudioControl {
         [DllImport("kernel32.dll")]
         public static extern bool CloseHandle(IntPtr hObject);
         
+        // Shell32 for large icons
+        [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+        public static extern IntPtr ExtractIcon(IntPtr hInst, string lpszExeFileName, int nIconIndex);
+        
+        [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+        public static extern int SHGetFileInfo(string pszPath, uint dwFileAttributes, ref SHFILEINFO psfi, uint cbFileInfo, uint uFlags);
+        
+        [DllImport("user32.dll")]
+        public static extern bool DestroyIcon(IntPtr hIcon);
+        
+        // For jumbo icons (256x256)
+        [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+        public static extern int SHGetImageList(int iImageList, ref Guid riid, out IImageList ppv);
+        
+        [DllImport("comctl32.dll", SetLastError = true)]
+        public static extern IntPtr ImageList_GetIcon(IntPtr himl, int i, int flags);
+        
+        public const uint SHGFI_ICON = 0x100;
+        public const uint SHGFI_LARGEICON = 0x0;
+        public const uint SHGFI_SMALLICON = 0x1;
+        public const uint SHGFI_SYSICONINDEX = 0x4000;
+        public const int SHIL_JUMBO = 4; // 256x256 if available
+        public const int SHIL_EXTRALARGE = 2; // 48x48
+        
         public const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
+        
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        public struct SHFILEINFO {
+            public IntPtr hIcon;
+            public int iIcon;
+            public uint dwAttributes;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)]
+            public string szDisplayName;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 80)]
+            public string szTypeName;
+        }
+        
+        [ComImport, Guid("46EB5926-582E-4017-9FDF-E8998DAA0950"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        public interface IImageList {
+            int Add(IntPtr hbmImage, IntPtr hbmMask, out int pi);
+            int ReplaceIcon(int i, IntPtr hicon, out int pi);
+            int SetOverlayImage(int iImage, int iOverlay);
+            int Replace(int i, IntPtr hbmImage, IntPtr hbmMask);
+            int AddMasked(IntPtr hbmImage, int crMask, out int pi);
+            int Draw(ref IMAGELISTDRAWPARAMS pimldp);
+            int Remove(int i);
+            int GetIcon(int i, int flags, out IntPtr picon);
+        }
+        
+        [StructLayout(LayoutKind.Sequential)]
+        public struct IMAGELISTDRAWPARAMS {
+            public int cbSize;
+            public IntPtr himl;
+            public int i;
+            public IntPtr hdcDst;
+            public int x, y, cx, cy;
+            public int xBitmap, yBitmap;
+            public int rgbBk, rgbFg;
+            public int fStyle, dwRop;
+            public int fState, Frame, crEffect;
+        }
         
         public static string GetProcessPath(int pid) {
             IntPtr handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
@@ -41,6 +101,44 @@ namespace AudioControl {
                 CloseHandle(handle);
             }
             return null;
+        }
+        
+        public static Icon GetLargeIcon(string filePath) {
+            try {
+                // Try to get jumbo icon (256x256) first
+                SHFILEINFO shfi = new SHFILEINFO();
+                int result = SHGetFileInfo(filePath, 0, ref shfi, (uint)Marshal.SizeOf(shfi), SHGFI_SYSICONINDEX);
+                
+                if (result != 0) {
+                    Guid iidImageList = new Guid("46EB5926-582E-4017-9FDF-E8998DAA0950");
+                    IImageList imgList;
+                    
+                    // Try jumbo first (256x256)
+                    if (SHGetImageList(SHIL_JUMBO, ref iidImageList, out imgList) == 0) {
+                        IntPtr hIcon;
+                        imgList.GetIcon(shfi.iIcon, 0, out hIcon);
+                        if (hIcon != IntPtr.Zero) {
+                            Icon icon = Icon.FromHandle(hIcon).Clone() as Icon;
+                            DestroyIcon(hIcon);
+                            return icon;
+                        }
+                    }
+                    
+                    // Fallback to extra large (48x48)
+                    if (SHGetImageList(SHIL_EXTRALARGE, ref iidImageList, out imgList) == 0) {
+                        IntPtr hIcon;
+                        imgList.GetIcon(shfi.iIcon, 0, out hIcon);
+                        if (hIcon != IntPtr.Zero) {
+                            Icon icon = Icon.FromHandle(hIcon).Clone() as Icon;
+                            DestroyIcon(hIcon);
+                            return icon;
+                        }
+                    }
+                }
+            } catch { }
+            
+            // Final fallback
+            return Icon.ExtractAssociatedIcon(filePath);
         }
     }
 
@@ -315,10 +413,9 @@ namespace AudioControl {
         
         public static string GetIconBase64(int pid) {
             try {
-                // Try QueryFullProcessImageName first (works for elevated processes)
+                // Get executable path using QueryFullProcessImageName
                 string exePath = NativeMethods.GetProcessPath(pid);
                 
-                // Fallback to Process.MainModule
                 if (string.IsNullOrEmpty(exePath)) {
                     try {
                         var proc = System.Diagnostics.Process.GetProcessById(pid);
@@ -330,18 +427,26 @@ namespace AudioControl {
                     return "";
                 }
                 
-                Icon icon = Icon.ExtractAssociatedIcon(exePath);
+                // Try to get large icon (256x256 or 48x48)
+                Icon icon = NativeMethods.GetLargeIcon(exePath);
                 if (icon == null) return "";
                 
-                using (Bitmap bmp = icon.ToBitmap())
-                using (Bitmap resized = new Bitmap(72, 72))
-                using (Graphics g = Graphics.FromImage(resized)) {
-                    g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
-                    g.DrawImage(bmp, 0, 0, 72, 72);
+                using (Bitmap bmp = icon.ToBitmap()) {
+                    // If icon is already large enough, just resize to 144x144
+                    int targetSize = 144;
                     
-                    using (MemoryStream ms = new MemoryStream()) {
-                        resized.Save(ms, System.Drawing.Imaging.ImageFormat.Png);
-                        return "data:image/png;base64," + Convert.ToBase64String(ms.ToArray());
+                    using (Bitmap resized = new Bitmap(targetSize, targetSize))
+                    using (Graphics g = Graphics.FromImage(resized)) {
+                        g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
+                        g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.HighQuality;
+                        g.PixelOffsetMode = System.Drawing.Drawing2D.PixelOffsetMode.HighQuality;
+                        g.CompositingQuality = System.Drawing.Drawing2D.CompositingQuality.HighQuality;
+                        g.DrawImage(bmp, 0, 0, targetSize, targetSize);
+                        
+                        using (MemoryStream ms = new MemoryStream()) {
+                            resized.Save(ms, System.Drawing.Imaging.ImageFormat.Png);
+                            return "data:image/png;base64," + Convert.ToBase64String(ms.ToArray());
+                        }
                     }
                 }
             } catch {
