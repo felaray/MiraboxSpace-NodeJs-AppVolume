@@ -16,6 +16,83 @@ plugin.didReceiveGlobalSettings = ({ payload: { settings } }) => {
     log.info('didReceiveGlobalSettings', settings);
 };
 
+// ==================== Event Logger Action ====================
+// Store contexts for event logger to broadcast events
+const eventLoggerContexts = new Set();
+// Track which PI is currently open for eventlogger
+let eventLoggerActivePI = null;
+
+// Helper function to send event to eventlogger PI
+function sendEventToLogger(eventType, application) {
+    if (eventLoggerActivePI) {
+        log.info(`Sending ${eventType} event to PI: ${application}`);
+        plugin.ws.send(JSON.stringify({
+            action: 'com.mirabox.streamdock.demo.eventlogger',
+            context: eventLoggerActivePI,
+            event: 'sendToPropertyInspector',
+            payload: {
+                event: 'applicationEvent',
+                data: { type: eventType, application, timestamp: new Date().toISOString() }
+            }
+        }));
+    } else {
+        log.info(`No active PI for ${eventType}: ${application}`);
+    }
+}
+
+// Listen for application launch events
+plugin.applicationDidLaunch = (data) => {
+    log.info('applicationDidLaunch', data);
+    const application = data.payload?.application || 'Unknown';
+    sendEventToLogger('launch', application);
+};
+
+// Listen for application terminate events
+plugin.applicationDidTerminate = (data) => {
+    log.info('applicationDidTerminate', data);
+    const application = data.payload?.application || 'Unknown';
+    sendEventToLogger('terminate', application);
+};
+
+// Event Logger Action Handler
+plugin.eventlogger = new Actions({
+    default: {},
+    _willAppear({ context, payload }) {
+        log.info("eventlogger: willAppear", context);
+        eventLoggerContexts.add(context);
+        plugin.setTitle(context, "Events");
+    },
+    _willDisappear({ context }) {
+        log.info('eventlogger: willDisappear', context);
+        eventLoggerContexts.delete(context);
+        if (eventLoggerActivePI === context) {
+            eventLoggerActivePI = null;
+        }
+    },
+    _propertyInspectorDidAppear({ context }) {
+        log.info('eventlogger: propertyInspectorDidAppear', context);
+        eventLoggerActivePI = context;
+    },
+    _propertyInspectorDidDisappear({ context }) {
+        log.info('eventlogger: propertyInspectorDidDisappear', context);
+        if (eventLoggerActivePI === context) {
+            eventLoggerActivePI = null;
+        }
+    },
+    sendToPlugin({ payload, context }) {
+        log.info('eventlogger: sendToPlugin received:', payload);
+        if (payload.event === 'piReady') {
+            log.info('Event Logger PI is ready, context:', context);
+            eventLoggerActivePI = context;
+        }
+    },
+    keyUp({ context, payload }) {
+        log.info('eventlogger: keyUp', context);
+        // Button press can be used to trigger a test event or show status
+        plugin.showOk(context);
+    }
+});
+
 plugin.demo = new Actions({
     default: {},
     async _willAppear({ context, payload }) {

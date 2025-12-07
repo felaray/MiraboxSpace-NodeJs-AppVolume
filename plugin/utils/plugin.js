@@ -42,6 +42,14 @@ class Plugins {
                 this.getGlobalSettings();
             }
             const data = JSON.parse(e.toString());
+
+            // DEBUG: Log all incoming events to help debug applicationDidLaunch
+            if (data.event && data.event.includes('application')) {
+                log.info('=== APPLICATION EVENT RECEIVED ===');
+                log.info('Event:', data.event);
+                log.info('Full data:', JSON.stringify(data));
+            }
+
             const action = data.action?.split('.').pop();
             this[action]?.[data.event]?.(data);
             if (data.event === 'didReceiveGlobalSettings') {

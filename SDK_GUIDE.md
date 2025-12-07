@@ -117,6 +117,93 @@ plugin.showOk(context);     // 顯示成功
 
 ---
 
+## 應用程式事件監聽
+
+StreamDock 支援監聽系統應用程式的啟動與關閉事件。
+
+### 設定 manifest.json
+
+在 `manifest.json` 中添加 `ApplicationsToMonitor` 配置：
+
+```json
+{
+  "ApplicationsToMonitor": {
+    "windows": [
+      "Notepad.exe",
+      "chrome.exe",
+      "spotify.exe"
+    ],
+    "mac": [
+      "com.apple.Notes",
+      "com.google.Chrome"
+    ]
+  }
+}
+```
+
+> ⚠️ **重要：Windows 11 進程名稱區分大小寫！**
+> - ✅ `Notepad.exe`（大寫 N）
+> - ❌ `notepad.exe`（小寫 n 可能無法匹配）
+>
+> 使用 PowerShell `Get-Process` 確認實際進程名稱。
+
+### 限制與注意事項
+
+1. **只能監聽列表內的應用程式** - 只有在 `ApplicationsToMonitor` 中明確列出的應用程式才會觸發事件，無法監聽所有應用程式
+2. **修改列表需重啟 StreamDock** - 更新 `manifest.json` 的 `ApplicationsToMonitor` 後，必須完全關閉並重新啟動 StreamDock 軟體才會生效
+3. **進程名稱必須完全匹配** - 包含大小寫、副檔名 `.exe` 等
+4. **macOS 使用 Bundle Identifier** - 例如 `com.apple.Safari`，而非執行檔名稱
+5. **無法取得進程詳細資訊** - 事件只包含應用程式名稱，不包含 PID、路徑等
+
+### 監聽事件
+
+```javascript
+// 應用程式啟動事件
+plugin.applicationDidLaunch = (data) => {
+    const app = data.payload?.application || 'Unknown';
+    log.info(`Application launched: ${app}`);
+};
+
+// 應用程式關閉事件
+plugin.applicationDidTerminate = (data) => {
+    const app = data.payload?.application || 'Unknown';
+    log.info(`Application terminated: ${app}`);
+};
+```
+
+### 發送事件到 Property Inspector
+
+由於 `sendToPropertyInspector` 預設只發送到當前活躍的 PI，需要追蹤 PI 狀態並使用直接 WebSocket 發送：
+
+```javascript
+let activePI = null;
+
+plugin.myAction = new Actions({
+    _propertyInspectorDidAppear({ context }) {
+        activePI = context;
+    },
+    _propertyInspectorDidDisappear({ context }) {
+        if (activePI === context) activePI = null;
+    }
+});
+
+plugin.applicationDidLaunch = (data) => {
+    if (activePI) {
+        plugin.ws.send(JSON.stringify({
+            action: 'com.example.myaction',
+            context: activePI,
+            event: 'sendToPropertyInspector',
+            payload: {
+                event: 'applicationEvent',
+                data: { type: 'launch', application: data.payload.application }
+            }
+        }));
+    }
+};
+```
+
+---
+
 ## Property Inspector (propertyInspector/index.js)
 
 ### 基本結構
