@@ -2,7 +2,8 @@ param(
     [string]$Command = "list",
     [int]$TargetPid,
     [string]$ProcessName,
-    [switch]$Grayscale
+    [switch]$Grayscale,
+    [switch]$Dimmed
 )
 
 $code = @"
@@ -548,7 +549,7 @@ namespace AudioControl {
             } catch { return false; }
         }
         
-        public static string GetIconBase64(int pid, bool grayscale = false) {
+        public static string GetIconBase64(int pid, bool grayscale = false, bool dimmed = false) {
             try {
                 // Get executable path using QueryFullProcessImageName
                 string exePath = NativeMethods.GetProcessPath(pid);
@@ -581,22 +582,37 @@ namespace AudioControl {
                         
                         Bitmap finalImage = resized;
                         
-                        // Convert to grayscale if requested
-                        if (grayscale) {
+                        // Apply color transformation if needed
+                        if (grayscale || dimmed) {
                             finalImage = new Bitmap(targetSize, targetSize);
-                            using (Graphics gGray = Graphics.FromImage(finalImage)) {
-                                // Grayscale color matrix
-                                var colorMatrix = new System.Drawing.Imaging.ColorMatrix(
-                                    new float[][] {
+                            using (Graphics gEffect = Graphics.FromImage(finalImage)) {
+                                float[][] matrix;
+                                
+                                if (dimmed) {
+                                    // Dark grayscale: grayscale + 35% brightness (more visible dimming)
+                                    float brightness = 0.35f;
+                                    matrix = new float[][] {
+                                        new float[] {0.3f * brightness, 0.3f * brightness, 0.3f * brightness, 0, 0},
+                                        new float[] {0.59f * brightness, 0.59f * brightness, 0.59f * brightness, 0, 0},
+                                        new float[] {0.11f * brightness, 0.11f * brightness, 0.11f * brightness, 0, 0},
+                                        new float[] {0, 0, 0, 1, 0},
+                                        new float[] {0, 0, 0, 0, 1}
+                                    };
+                                } else {
+                                    // Normal grayscale
+                                    matrix = new float[][] {
                                         new float[] {0.3f, 0.3f, 0.3f, 0, 0},
                                         new float[] {0.59f, 0.59f, 0.59f, 0, 0},
                                         new float[] {0.11f, 0.11f, 0.11f, 0, 0},
                                         new float[] {0, 0, 0, 1, 0},
                                         new float[] {0, 0, 0, 0, 1}
-                                    });
+                                    };
+                                }
+                                
+                                var colorMatrix = new System.Drawing.Imaging.ColorMatrix(matrix);
                                 var attributes = new System.Drawing.Imaging.ImageAttributes();
                                 attributes.SetColorMatrix(colorMatrix);
-                                gGray.DrawImage(resized, 
+                                gEffect.DrawImage(resized, 
                                     new Rectangle(0, 0, targetSize, targetSize),
                                     0, 0, targetSize, targetSize,
                                     GraphicsUnit.Pixel, attributes);
@@ -605,7 +621,7 @@ namespace AudioControl {
                         
                         using (MemoryStream ms = new MemoryStream()) {
                             finalImage.Save(ms, System.Drawing.Imaging.ImageFormat.Png);
-                            if (grayscale && finalImage != resized) finalImage.Dispose();
+                            if ((grayscale || dimmed) && finalImage != resized) finalImage.Dispose();
                             return "data:image/png;base64," + Convert.ToBase64String(ms.ToArray());
                         }
                     }
@@ -643,7 +659,7 @@ elseif ($Command -eq "getmute") {
 }
 elseif ($Command -eq "geticon") {
     if ($TargetPid -gt 0) {
-        $base64 = [AudioControl.AudioUtils]::GetIconBase64($TargetPid, $Grayscale)
+        $base64 = [AudioControl.AudioUtils]::GetIconBase64($TargetPid, $Grayscale, $Dimmed)
         Write-Output $base64
     }
 }

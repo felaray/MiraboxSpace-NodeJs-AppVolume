@@ -305,11 +305,16 @@ function saveSettings(context, newSettings) {
     plugin.setSettings(context, merged);
 }
 
-// Show "Not Running" with grayscale cached icon
+// Show not running state with dimmed (dark grayscale) icon - no title
 function showNotRunning(context, settings) {
-    plugin.setTitle(context, "Not Running");
-    if (settings.cachedIconGrayscale) {
-        log.info('Using cached grayscale icon');
+    // Clear any title - just show the dimmed icon
+    plugin.setTitle(context, "");
+    if (settings.cachedIconDimmed) {
+        log.info('Using cached dimmed icon');
+        plugin.setImage(context, settings.cachedIconDimmed);
+    } else if (settings.cachedIconGrayscale) {
+        // Fallback to grayscale if dimmed not available
+        log.info('Using cached grayscale icon (dimmed not available)');
         plugin.setImage(context, settings.cachedIconGrayscale);
     }
 }
@@ -465,6 +470,23 @@ function fetchGrayscaleForCache(context, pid) {
         if (iconData && iconData.startsWith('data:image/png;base64,')) {
             log.info('Caching grayscale icon');
             saveSettings(context, { cachedIconGrayscale: iconData });
+            // Also cache dimmed version for "not running" state
+            fetchDimmedForCache(context, pid);
+        }
+    });
+}
+
+// Fetch dimmed icon for caching (dark grayscale for "not running" state)
+function fetchDimmedForCache(context, pid) {
+    const command = `powershell -ExecutionPolicy Bypass -File "${scriptPath}" -Command geticon -TargetPid ${pid} -Dimmed`;
+
+    exec(command, { encoding: 'utf8', maxBuffer: 1024 * 1024 * 5 }, (error, stdout, stderr) => {
+        if (error) return;
+
+        const iconData = stdout.trim();
+        if (iconData && iconData.startsWith('data:image/png;base64,')) {
+            log.info('Caching dimmed icon');
+            saveSettings(context, { cachedIconDimmed: iconData });
         }
     });
 }
