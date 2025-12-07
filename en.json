@@ -1,23 +1,21 @@
 {
-  "Name": "demo",
-  "Description": "demo",
-  "Category": "demo",
-  "com.mirabox.streamdock.demo.demo": {
-    "Name": "",
-    "Tooltip": ""
+  "Name": "App Volume Control",
+  "Description": "Control Windows application audio volume and mute state",
+  "Category": "Audio",
+  "com.mirabox.streamdock.appvolume.control": {
+    "Name": "App Volume Control",
+    "Tooltip": "Control application volume and mute state"
+  },
+  "com.mirabox.streamdock.appvolume.eventlogger": {
+    "Name": "Event Logger",
+    "Tooltip": "Monitor application launch and terminate events"
   },
   "Localization": {
-    "Playback Device": "Playback Device",
     "Loading...": "Loading...",
-    "Time Display": "Time Display",
-    "Time Remaining": "Time Remaining",
-    "Time Elapsed": "Time Elapsed",
-    "Show Title": "Show Title",
-    "Display Format": "Display Format",
-    "Title": "Title",
-    "Title - Artist": "Title - Artist",
-    "Artist": "Artist",
-    "Artist - Title": "Artist - Title",
-    "Logout": "Logout"
+    "Select Application": "Select Application",
+    "Muted": "Muted",
+    "Unmuted": "Unmuted",
+    "Not Running": "Not Running",
+    "Refresh": "Refresh"
   }
 }

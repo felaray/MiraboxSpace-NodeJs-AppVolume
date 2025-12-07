@@ -1,4 +1,4 @@
-# Stream Dock 音訊控制外掛程式
+# Stream Dock App Volume Control / 應用程式音量控制外掛程式
 
 Stream Dock 外掛程式，用於控制 Windows 應用程式的音訊靜音狀態。
 

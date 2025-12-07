@@ -2,7 +2,7 @@
   "Actions": [
     {
       "Icon": "static/App-logo.png",
-      "Name": "demo",
+      "Name": "App Volume Control",
       "DisableAutomaticStates": true,
       "States": [
         {
@@ -19,8 +19,8 @@
       "Controllers": [],
       "UserTitleEnabled": true,
       "SupportedInMultiActions": true,
-      "Tooltip": "demo operation",
-      "UUID": "com.mirabox.streamdock.demo.demo",
+      "Tooltip": "Control application volume and mute state",
+      "UUID": "com.mirabox.streamdock.appvolume.control",
       "PropertyInspectorPath": "propertyInspector/demo/index.html"
     },
     {
@@ -38,18 +38,18 @@
       "UserTitleEnabled": true,
       "SupportedInMultiActions": false,
       "Tooltip": "Monitor application launch and terminate events",
-      "UUID": "com.mirabox.streamdock.demo.eventlogger",
+      "UUID": "com.mirabox.streamdock.appvolume.eventlogger",
       "PropertyInspectorPath": "propertyInspector/eventlogger/index.html"
     }
   ],
   "SDKVersion": 1,
   "Author": "MiraBox",
-  "Name": "demo",
+  "Name": "App Volume Control",
   "Icon": "static/App-logo.png",
   "CodePathWin": "plugin/index.js",
   "CodePathMac": "plugin/index.js",
-  "Description": "demo operation",
-  "Category": "demo",
+  "Description": "Control Windows application audio volume and mute state",
+  "Category": "Audio",
   "CategoryIcon": "static/App-logo.png",
   "Version": "1.0.0",
   "URL": "https://mirabox.key123.vip/home",

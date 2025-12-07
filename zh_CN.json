@@ -1,23 +1,21 @@
 {
-  "Name": "demo",
-  "Description": "demo",
-  "Category": "demo",
-  "com.mirabox.streamdock.demo.demo": {
-    "Name": "demo",
-    "Tooltip": "demo"
+  "Name": "應用程式音量控制",
+  "Description": "控制 Windows 應用程式音量及靜音狀態",
+  "Category": "音訊",
+  "com.mirabox.streamdock.appvolume.control": {
+    "Name": "音量控制",
+    "Tooltip": "控制應用程式音量及靜音狀態"
+  },
+  "com.mirabox.streamdock.appvolume.eventlogger": {
+    "Name": "事件記錄器",
+    "Tooltip": "監控應用程式啟動與關閉事件"
   },
   "Localization": {
-    "Playback Device": "播放设备",
-    "Loading...": "加载中...",
-    "Time Display": "时间显示",
-    "Time Remaining": "剩余时间",
-    "Time Elapsed": "已用时间",
-    "Show Title": "显示标题",
-    "Display Format": "显示格式",
-    "Title": "标题",
-    "Title - Artist": "标题 - 歌手",
-    "Artist": "歌手",
-    "Artist - Title": "歌手 - 标题",
-    "Logout": "注销"
+    "Loading...": "載入中...",
+    "Select Application": "選擇應用程式",
+    "Muted": "已靜音",
+    "Unmuted": "已取消靜音",
+    "Not Running": "未執行",
+    "Refresh": "重新整理"
   }
 }

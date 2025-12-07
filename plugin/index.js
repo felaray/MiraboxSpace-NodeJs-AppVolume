@@ -2,7 +2,7 @@ const { Plugins, Actions, log, EventEmitter } = require('./utils/plugin');
 const { exec } = require('child_process');
 const path = require('path');
 
-const plugin = new Plugins('demo');
+const plugin = new Plugins('appvolume');
 const scriptPath = path.join(__dirname, 'scripts', 'AudioControl.ps1');
 
 // Store mute state, settings, and polling timers per context
@@ -27,7 +27,7 @@ function sendEventToLogger(eventType, application) {
     if (eventLoggerActivePI) {
         log.info(`Sending ${eventType} event to PI: ${application}`);
         plugin.ws.send(JSON.stringify({
-            action: 'com.mirabox.streamdock.demo.eventlogger',
+            action: 'com.mirabox.streamdock.appvolume.eventlogger',
             context: eventLoggerActivePI,
             event: 'sendToPropertyInspector',
             payload: {
@@ -93,10 +93,10 @@ plugin.eventlogger = new Actions({
     }
 });
 
-plugin.demo = new Actions({
+plugin.control = new Actions({
     default: {},
     async _willAppear({ context, payload }) {
-        log.info("demo: willAppear", context);
+        log.info("control: willAppear", context);
         const settings = payload.settings || {};
 
         // Cache settings for this context
