@@ -5,9 +5,12 @@ const path = require('path');
 const plugin = new Plugins('demo');
 const scriptPath = path.join(__dirname, 'scripts', 'AudioControl.ps1');
 
-// Store mute state and settings per context
+// Store mute state, settings, and polling timers per context
 const muteStates = {};
-const contextSettings = {};  // Cache settings for merging
+const contextSettings = {};
+const pollingTimers = {};  // Store polling timers for cleanup
+
+const POLLING_INTERVAL = 5000;  // 5 seconds
 
 plugin.didReceiveGlobalSettings = ({ payload: { settings } }) => {
     log.info('didReceiveGlobalSettings', settings);
@@ -22,17 +25,23 @@ plugin.demo = new Actions({
         // Cache settings for this context
         contextSettings[context] = { ...settings };
 
-        // Use process name to find current PID (handles app restarts)
+        // Initial check
         if (settings.selectedProcessName) {
             log.info(`Looking up PID for process: ${settings.selectedProcessName}`);
             findPidAndUpdateIcon(context, settings);
         } else if (settings.selectedAppPid) {
-            // Fallback to saved PID for backward compatibility
             checkMuteAndUpdateIcon(context, settings.selectedAppPid, settings);
         }
+
+        // Start polling timer
+        startPolling(context);
     },
     _willDisappear({ context }) {
         log.info('willDisAppear', context);
+
+        // Stop polling timer
+        stopPolling(context);
+
         delete muteStates[context];
         delete contextSettings[context];
     },
@@ -47,7 +56,7 @@ plugin.demo = new Actions({
         // Update cached settings
         contextSettings[context] = { ...settings };
 
-        // When user selects an app, use process name for lookup
+        // Immediately check new app status
         if (settings.selectedProcessName) {
             findPidAndUpdateIcon(context, settings);
         } else if (settings.selectedAppPid) {
@@ -113,6 +122,102 @@ plugin.demo = new Actions({
     dialDown({ context, payload }) { },
     dialRotate({ context, payload }) { }
 });
+
+// Start polling for app status
+function startPolling(context) {
+    // Clear any existing timer
+    stopPolling(context);
+
+    log.info(`Starting 5-second polling for context: ${context}`);
+
+    pollingTimers[context] = setInterval(() => {
+        pollAppStatus(context);
+    }, POLLING_INTERVAL);
+}
+
+// Stop polling for app status
+function stopPolling(context) {
+    if (pollingTimers[context]) {
+        log.info(`Stopping polling for context: ${context}`);
+        clearInterval(pollingTimers[context]);
+        delete pollingTimers[context];
+    }
+}
+
+// Poll app status and update icon
+function pollAppStatus(context) {
+    const settings = contextSettings[context];
+    if (!settings || !settings.selectedProcessName) {
+        return;
+    }
+
+    const processName = settings.selectedProcessName;
+    log.info(`Polling status for: ${processName}`);
+
+    const command = `powershell -ExecutionPolicy Bypass -File "${scriptPath}" -Command getpid -ProcessName "${processName}"`;
+
+    exec(command, { encoding: 'utf8' }, (error, stdout, stderr) => {
+        if (error) {
+            // App not running
+            handleAppNotRunning(context, settings);
+            return;
+        }
+
+        const pid = parseInt(stdout.trim());
+        if (pid > 0) {
+            // App is running - check mute status
+            handleAppRunning(context, pid, settings);
+        } else {
+            // App not running
+            handleAppNotRunning(context, settings);
+        }
+    });
+}
+
+// Handle when app is running
+function handleAppRunning(context, pid, settings) {
+    const command = `powershell -ExecutionPolicy Bypass -File "${scriptPath}" -Command getmute -TargetPid ${pid}`;
+
+    exec(command, { encoding: 'utf8' }, (error, stdout, stderr) => {
+        if (error) {
+            handleAppNotRunning(context, settings);
+            return;
+        }
+
+        const isMuted = stdout.trim().toLowerCase() === 'true';
+        const previousMuted = muteStates[context];
+
+        // Only update if state changed
+        if (previousMuted !== isMuted || previousMuted === undefined) {
+            log.info(`Status changed for ${settings.selectedProcessName}: muted=${isMuted}`);
+            muteStates[context] = isMuted;
+
+            // Clear "Not Running" title
+            plugin.setTitle(context, "");
+
+            // Update icon based on mute status
+            if (isMuted && settings.cachedIconGrayscale) {
+                plugin.setImage(context, settings.cachedIconGrayscale);
+            } else if (!isMuted && settings.cachedIconBase64) {
+                plugin.setImage(context, settings.cachedIconBase64);
+            } else {
+                // Need to fetch icon
+                fetchAndSetIcon(context, pid, isMuted, true);
+            }
+        }
+    });
+}
+
+// Handle when app is not running
+function handleAppNotRunning(context, settings) {
+    const wasRunning = muteStates[context] !== 'not_running';
+
+    if (wasRunning) {
+        log.info(`App stopped running: ${settings.selectedProcessName}`);
+        muteStates[context] = 'not_running';
+        showNotRunning(context, settings);
+    }
+}
 
 // Save settings with merge (preserves existing settings)
 function saveSettings(context, newSettings) {
