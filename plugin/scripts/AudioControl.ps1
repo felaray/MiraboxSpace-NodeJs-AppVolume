@@ -37,7 +37,34 @@ namespace AudioControl {
         
         [DllImport("user32.dll")]
         public static extern bool DestroyIcon(IntPtr hIcon);
-        
+
+        // Window icons (for apps hosted by a generic exe, e.g. Minecraft in javaw)
+        public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+
+        [DllImport("user32.dll")]
+        public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+
+        [DllImport("user32.dll")]
+        public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
+
+        [DllImport("user32.dll")]
+        public static extern bool IsWindowVisible(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        public static extern IntPtr GetWindow(IntPtr hWnd, uint uCmd);
+
+        [DllImport("user32.dll")]
+        public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam,
+                                                       uint flags, uint timeout, out IntPtr result);
+
+        [DllImport("user32.dll", EntryPoint = "GetClassLongPtrW")]
+        public static extern IntPtr GetClassLongPtr(IntPtr hWnd, int nIndex);
+
+        public const uint WM_GETICON = 0x007F;
+        public const uint SMTO_ABORTIFHUNG = 0x0002;
+        public const uint GW_OWNER = 4;
+        public const int GCLP_HICON = -14;
+
         // For jumbo icons (256x256)
         [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
         public static extern int SHGetImageList(int iImageList, ref Guid riid, out IImageList ppv);
@@ -634,6 +661,145 @@ namespace AudioControl {
             } catch { return false; }
         }
         
+        // Bounding box of the pixels that are not (almost) fully transparent.
+        // Returns an empty rectangle if the image has no visible pixels.
+        static Rectangle GetContentBounds(Bitmap bmp) {
+            var rect = new Rectangle(0, 0, bmp.Width, bmp.Height);
+            var data = bmp.LockBits(rect, System.Drawing.Imaging.ImageLockMode.ReadOnly,
+                                    System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+            try {
+                int minX = bmp.Width, minY = bmp.Height, maxX = -1, maxY = -1;
+                byte[] row = new byte[data.Stride];
+                for (int y = 0; y < bmp.Height; y++) {
+                    Marshal.Copy(IntPtr.Add(data.Scan0, y * data.Stride), row, 0, data.Stride);
+                    for (int x = 0; x < bmp.Width; x++) {
+                        if (row[x * 4 + 3] > 16) {   // alpha byte of BGRA
+                            if (x < minX) minX = x;
+                            if (x > maxX) maxX = x;
+                            if (y < minY) minY = y;
+                            if (y > maxY) maxY = y;
+                        }
+                    }
+                }
+                if (maxX < 0) return Rectangle.Empty;
+                return new Rectangle(minX, minY, maxX - minX + 1, maxY - minY + 1);
+            } finally {
+                bmp.UnlockBits(data);
+            }
+        }
+
+        // When an exe has no 256x256 icon, the shell's jumbo image list returns
+        // a 256x256 canvas with the small (32/48 px) icon in the top-left corner.
+        // In that case use a square, centered on the content, as the source area
+        // so the icon fills the button. Icons that already fill most of the
+        // canvas keep the full canvas, including their designed margins.
+        static Rectangle GetIconSourceRect(Bitmap bmp) {
+            var full = new Rectangle(0, 0, bmp.Width, bmp.Height);
+            var content = GetContentBounds(bmp);
+            if (content.IsEmpty) return full;
+
+            int side = Math.Max(content.Width, content.Height);
+            if (side * 2 > Math.Min(bmp.Width, bmp.Height)) return full;
+
+            int x = content.X + content.Width / 2 - side / 2;
+            int y = content.Y + content.Height / 2 - side / 2;
+            x = Math.Max(0, Math.Min(x, bmp.Width - side));
+            y = Math.Max(0, Math.Min(y, bmp.Height - side));
+            return new Rectangle(x, y, side, side);
+        }
+
+        // The big icon of the process's main (visible, unowned) window, or null.
+        // Apps hosted by a generic exe (Minecraft in javaw.exe) set their real
+        // icon on the window, not on the exe.
+        static Bitmap GetWindowIconBitmap(int pid) {
+            IntPtr found = IntPtr.Zero;
+            NativeMethods.EnumWindows((h, l) => {
+                uint wpid;
+                NativeMethods.GetWindowThreadProcessId(h, out wpid);
+                if (wpid != (uint)pid || !NativeMethods.IsWindowVisible(h)) return true;
+                if (NativeMethods.GetWindow(h, NativeMethods.GW_OWNER) != IntPtr.Zero) return true;
+
+                IntPtr icon;
+                // ICON_BIG, then ICON_SMALL2; time out quickly on a hung window
+                NativeMethods.SendMessageTimeout(h, NativeMethods.WM_GETICON, (IntPtr)1, IntPtr.Zero,
+                                                 NativeMethods.SMTO_ABORTIFHUNG, 100, out icon);
+                if (icon == IntPtr.Zero)
+                    NativeMethods.SendMessageTimeout(h, NativeMethods.WM_GETICON, (IntPtr)2, IntPtr.Zero,
+                                                     NativeMethods.SMTO_ABORTIFHUNG, 100, out icon);
+                if (icon == IntPtr.Zero) icon = NativeMethods.GetClassLongPtr(h, NativeMethods.GCLP_HICON);
+                if (icon == IntPtr.Zero) return true;
+
+                found = icon;
+                return false;   // stop enumerating
+            }, IntPtr.Zero);
+
+            if (found == IntPtr.Zero) return null;
+            try {
+                // The window owns this HICON: copy it, never destroy it
+                using (var icon = Icon.FromHandle(found)) return icon.ToBitmap();
+            } catch { return null; }
+        }
+
+        // True if two icon images look the same once drawn at the same small
+        // size, i.e. the window just reuses the exe's own icon.
+        static bool IconsLookAlike(Bitmap a, Rectangle srcA, Bitmap b, Rectangle srcB) {
+            const int n = 16;
+            using (var sa = new Bitmap(n, n))
+            using (var sb = new Bitmap(n, n)) {
+                using (var g = Graphics.FromImage(sa)) {
+                    g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBilinear;
+                    g.DrawImage(a, new Rectangle(0, 0, n, n), srcA, GraphicsUnit.Pixel);
+                }
+                using (var g = Graphics.FromImage(sb)) {
+                    g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBilinear;
+                    g.DrawImage(b, new Rectangle(0, 0, n, n), srcB, GraphicsUnit.Pixel);
+                }
+                long diff = 0;
+                for (int y = 0; y < n; y++) {
+                    for (int x = 0; x < n; x++) {
+                        Color ca = sa.GetPixel(x, y), cb = sb.GetPixel(x, y);
+                        // Compare colors premultiplied by alpha, so transparent pixels match
+                        diff += Math.Abs(ca.R * ca.A - cb.R * cb.A) / 255
+                              + Math.Abs(ca.G * ca.A - cb.G * cb.A) / 255
+                              + Math.Abs(ca.B * ca.A - cb.B * cb.A) / 255
+                              + Math.Abs(ca.A - cb.A);
+                    }
+                }
+                double avg = diff / (double)(n * n * 4);
+                return avg < 24;
+            }
+        }
+
+        // Pick the image and source area to draw on the button.
+        // Caller disposes the returned bitmap.
+        static Bitmap ChooseIconImage(int pid, string exePath, out Rectangle src) {
+            Bitmap exeBmp = null;
+            Icon exeIcon = NativeMethods.GetLargeIcon(exePath);
+            if (exeIcon != null) {
+                exeBmp = exeIcon.ToBitmap();
+                exeIcon.Dispose();
+            }
+
+            Rectangle exeSrc = exeBmp != null ? GetIconSourceRect(exeBmp) : Rectangle.Empty;
+            bool exeHasLargeIcon = exeBmp != null && exeSrc.Width > 64;
+            if (exeHasLargeIcon) { src = exeSrc; return exeBmp; }
+
+            Bitmap winBmp = null;
+            try { winBmp = GetWindowIconBitmap(pid); } catch { }
+            if (winBmp != null) {
+                Rectangle winSrc = GetIconSourceRect(winBmp);
+                if (exeBmp == null || !IconsLookAlike(exeBmp, exeSrc, winBmp, winSrc)) {
+                    if (exeBmp != null) exeBmp.Dispose();
+                    src = winSrc;
+                    return winBmp;
+                }
+                winBmp.Dispose();
+            }
+
+            src = exeSrc;
+            return exeBmp;
+        }
+
         public static string GetIconBase64(int pid, bool grayscale = false, bool dimmed = false) {
             try {
                 // Get executable path using QueryFullProcessImageName
@@ -650,20 +816,32 @@ namespace AudioControl {
                     return "";
                 }
                 
-                // Try to get large icon (256x256 or 48x48)
-                Icon icon = NativeMethods.GetLargeIcon(exePath);
-                if (icon == null) return "";
-                
-                using (Bitmap bmp = icon.ToBitmap()) {
+                // Exe icon (256x256 if it has one), or the window's icon
+                Rectangle src;
+                Bitmap chosen = ChooseIconImage(pid, exePath, out src);
+                if (chosen == null) return "";
+
+                using (Bitmap bmp = chosen) {
                     int targetSize = 144;
-                    
+
                     using (Bitmap resized = new Bitmap(targetSize, targetSize))
                     using (Graphics g = Graphics.FromImage(resized)) {
-                        g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
                         g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.HighQuality;
-                        g.PixelOffsetMode = System.Drawing.Drawing2D.PixelOffsetMode.HighQuality;
                         g.CompositingQuality = System.Drawing.Drawing2D.CompositingQuality.HighQuality;
-                        g.DrawImage(bmp, 0, 0, targetSize, targetSize);
+                        if (src.Width <= 32) {
+                            // Tiny (often pixel-art) icon: enlarge by a whole factor
+                            // with hard pixel edges, centered, so it stays sharp
+                            int scale = targetSize / src.Width;
+                            int size = src.Width * scale;
+                            int offset = (targetSize - size) / 2;
+                            g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.NearestNeighbor;
+                            g.PixelOffsetMode = System.Drawing.Drawing2D.PixelOffsetMode.Half;
+                            g.DrawImage(bmp, new Rectangle(offset, offset, size, size), src, GraphicsUnit.Pixel);
+                        } else {
+                            g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
+                            g.PixelOffsetMode = System.Drawing.Drawing2D.PixelOffsetMode.HighQuality;
+                            g.DrawImage(bmp, new Rectangle(0, 0, targetSize, targetSize), src, GraphicsUnit.Pixel);
+                        }
                         
                         Bitmap finalImage = resized;
                         

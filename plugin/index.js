@@ -16,7 +16,11 @@ const pollingContexts = new Set();  // control buttons currently on screen
 let pollingTimer = null;
 let pollInFlight = false;
 
-const POLLING_INTERVAL = 5000;  // 5 seconds
+const POLLING_INTERVAL = 2000;  // 2 seconds; one status query costs ~50 ms in the worker
+
+// Bump when the icon rendering changes, so buttons re-fetch cached icons.
+// 2: small exe icons fill the button; window icon for apps like Minecraft.
+const ICON_CACHE_VERSION = 2;
 
 plugin.didReceiveGlobalSettings = ({ payload: { settings } }) => {
     log.info('didReceiveGlobalSettings', settings);
@@ -255,8 +259,12 @@ function handleAppRunning(context, pid, isMuted, settings) {
         // Clear "Not Running" title
         plugin.setTitle(context, "");
 
-        // Update icon based on mute status
-        if (isMuted && settings.cachedIconGrayscale) {
+        // Update icon based on mute status (re-fetch if the cache is from an
+        // older icon renderer)
+        const cacheValid = settings.iconCacheVersion === ICON_CACHE_VERSION;
+        if (!cacheValid) {
+            fetchAndSetIcon(context, pid, isMuted, true);
+        } else if (isMuted && settings.cachedIconGrayscale) {
             plugin.setImage(context, settings.cachedIconGrayscale);
         } else if (!isMuted && settings.cachedIconBase64) {
             plugin.setImage(context, settings.cachedIconBase64);
@@ -282,6 +290,10 @@ function handleAppNotRunning(context, settings) {
 function saveSettings(context, newSettings) {
     const existing = contextSettings[context] || {};
     const merged = { ...existing, ...newSettings };
+    // Mark icon caches with the renderer version that produced them
+    if (Object.keys(newSettings).some((k) => k.startsWith('cachedIcon'))) {
+        merged.iconCacheVersion = ICON_CACHE_VERSION;
+    }
     contextSettings[context] = merged;
     log.info('Saving merged settings:', Object.keys(merged));
     plugin.setSettings(context, merged);
