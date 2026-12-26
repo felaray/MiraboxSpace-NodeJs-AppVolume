@@ -69,9 +69,6 @@ namespace AudioControl {
         [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
         public static extern int SHGetImageList(int iImageList, ref Guid riid, out IImageList ppv);
         
-        [DllImport("comctl32.dll", SetLastError = true)]
-        public static extern IntPtr ImageList_GetIcon(IntPtr himl, int i, int flags);
-        
         public const uint SHGFI_ICON = 0x100;
         public const uint SHGFI_LARGEICON = 0x0;
         public const uint SHGFI_SMALLICON = 0x1;
@@ -514,13 +511,15 @@ namespace AudioControl {
                                 object entryObj;
                                 if (proc != null && result.TryGetValue(proc.ProcessName, out entryObj)) {
                                     var entry = (Dictionary<string, object>)entryObj;
-                                    // Keep the first session found, same as GetPidByName
-                                    if ((int)entry["pid"] <= 0) {
-                                        entry["pid"] = (int)spid;
+                                    // Use the first process found, same as GetPidByName.
+                                    // Muted only if ALL of that process's sessions are.
+                                    bool first = (int)entry["pid"] <= 0;
+                                    if (first || (int)entry["pid"] == (int)spid) {
                                         bool muted = false;
                                         var vol = ctl as ISimpleAudioVolume;
                                         if (vol != null) vol.GetMute(out muted);
-                                        entry["muted"] = muted;
+                                        entry["pid"] = (int)spid;
+                                        entry["muted"] = first ? muted : ((bool)entry["muted"] && muted);
                                     }
                                 }
                             } catch { }
@@ -539,22 +538,32 @@ namespace AudioControl {
             return result;
         }
 
-        public static void ToggleMute(int pid) {
+        // A program can own several audio sessions (one per stream). It counts
+        // as muted only when ALL of its sessions are muted, and toggling sets
+        // every session to the same new state, so they never drift apart.
+        //
+        // Visits every session of pid on the default render device. If setTo
+        // has a value, sets that mute state on all of them. Returns the number
+        // of sessions found; allMuted is the state before any change.
+        static int VisitPidSessions(int pid, bool? setTo, out bool allMuted) {
+            allMuted = true;
+            int found = 0;
             try {
                 var devEnum = new MMDeviceEnumerator() as IMMDeviceEnumerator;
-                if (devEnum == null) return;
+                if (devEnum == null) return 0;
 
                 IMMDevice device;
                 int hr = devEnum.GetDefaultAudioEndpoint(0, 0, out device);
                 if (hr != 0 || device == null) hr = devEnum.GetDefaultAudioEndpoint(0, 1, out device);
-                if (device == null) return;
+                if (device == null) { Marshal.ReleaseComObject(devEnum); return 0; }
 
                 object mgrObj;
                 Guid IID = typeof(IAudioSessionManager2).GUID;
                 hr = device.Activate(ref IID, 0, IntPtr.Zero, out mgrObj);
                 if (hr != 0 || mgrObj == null) {
                     Marshal.ReleaseComObject(device);
-                    return;
+                    Marshal.ReleaseComObject(devEnum);
+                    return 0;
                 }
 
                 var mgr = mgrObj as IAudioSessionManager2;
@@ -563,7 +572,8 @@ namespace AudioControl {
                 if (hr != 0 || sessions == null) {
                     Marshal.ReleaseComObject(mgr);
                     Marshal.ReleaseComObject(device);
-                    return;
+                    Marshal.ReleaseComObject(devEnum);
+                    return 0;
                 }
 
                 int count;
@@ -579,12 +589,14 @@ namespace AudioControl {
                     if (ctl2 != null) {
                         uint spid;
                         ctl2.GetProcessId(out spid);
-                        if (spid == pid) {
+                        if (spid == (uint)pid) {
                             var vol = ctl as ISimpleAudioVolume;
                             if (vol != null) {
                                 bool muted;
                                 vol.GetMute(out muted);
-                                vol.SetMute(!muted, ref empty);
+                                if (!muted) allMuted = false;
+                                if (setTo.HasValue && muted != setTo.Value) vol.SetMute(setTo.Value, ref empty);
+                                found++;
                             }
                         }
                         Marshal.ReleaseComObject(ctl2);
@@ -597,68 +609,24 @@ namespace AudioControl {
                 Marshal.ReleaseComObject(device);
                 Marshal.ReleaseComObject(devEnum);
             } catch { }
+
+            if (found == 0) allMuted = false;
+            return found;
         }
-        
+
+        // Mute all sessions of pid if any is audible, otherwise unmute all.
+        public static void ToggleMute(int pid) {
+            bool allMuted;
+            if (VisitPidSessions(pid, null, out allMuted) == 0) return;
+            bool ignored;
+            VisitPidSessions(pid, !allMuted, out ignored);
+        }
+
+        // True only when every session of pid is muted.
         public static bool GetMuteStatus(int pid) {
-            try {
-                var devEnum = new MMDeviceEnumerator() as IMMDeviceEnumerator;
-                if (devEnum == null) return false;
-
-                IMMDevice device;
-                int hr = devEnum.GetDefaultAudioEndpoint(0, 0, out device);
-                if (hr != 0 || device == null) hr = devEnum.GetDefaultAudioEndpoint(0, 1, out device);
-                if (device == null) return false;
-
-                object mgrObj;
-                Guid IID = typeof(IAudioSessionManager2).GUID;
-                hr = device.Activate(ref IID, 0, IntPtr.Zero, out mgrObj);
-                if (hr != 0 || mgrObj == null) {
-                    Marshal.ReleaseComObject(device);
-                    return false;
-                }
-
-                var mgr = mgrObj as IAudioSessionManager2;
-                IAudioSessionEnumerator sessions;
-                hr = mgr.GetSessionEnumerator(out sessions);
-                if (hr != 0 || sessions == null) {
-                    Marshal.ReleaseComObject(mgr);
-                    Marshal.ReleaseComObject(device);
-                    return false;
-                }
-
-                int count;
-                sessions.GetCount(out count);
-                bool muted = false;
-
-                for (int i = 0; i < count; i++) {
-                    IAudioSessionControl ctl;
-                    sessions.GetSession(i, out ctl);
-                    if (ctl == null) continue;
-
-                    var ctl2 = ctl as IAudioSessionControl2;
-                    if (ctl2 != null) {
-                        uint spid;
-                        ctl2.GetProcessId(out spid);
-                        if (spid == pid) {
-                            var vol = ctl as ISimpleAudioVolume;
-                            if (vol != null) {
-                                vol.GetMute(out muted);
-                            }
-                            Marshal.ReleaseComObject(ctl2);
-                            Marshal.ReleaseComObject(ctl);
-                            break;
-                        }
-                        Marshal.ReleaseComObject(ctl2);
-                    }
-                    Marshal.ReleaseComObject(ctl);
-                }
-
-                Marshal.ReleaseComObject(sessions);
-                Marshal.ReleaseComObject(mgr);
-                Marshal.ReleaseComObject(device);
-                Marshal.ReleaseComObject(devEnum);
-                return muted;
-            } catch { return false; }
+            bool allMuted;
+            VisitPidSessions(pid, null, out allMuted);
+            return allMuted;
         }
         
         // Bounding box of the pixels that are not (almost) fully transparent.
