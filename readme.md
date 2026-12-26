@@ -1,71 +1,149 @@
 # Stream Dock App Volume Control / 應用程式音量控制外掛程式
 
-Stream Dock 外掛程式，用於控制 Windows 應用程式的音訊靜音狀態。
+Stream Dock 外掛程式：一鍵切換個別 Windows 應用程式（遊戲、瀏覽器、音樂播放器等）的靜音狀態，並在按鈕上顯示該程式的圖示與狀態。
 
-## 功能特點
+## 功能
 
-### 🎮 應用程式音訊控制
-- 從 Property Inspector 選擇正在播放音訊的應用程式
-- 按下 Stream Dock 按鈕切換該應用程式的靜音狀態
-- 支援所有 Windows 音訊應用程式（包括遊戲、瀏覽器等）
+- **一鍵靜音**：按下按鈕切換所選程式的靜音狀態，不影響其他程式的聲音。
+- **圖示即狀態**：自動擷取程式的高解析度圖示（256×256 縮放至 144×144），未靜音為彩色、已靜音為灰階、未執行為暗色。
+- **跨重啟有效**：以程式名稱（而非 PID）記住設定，程式或 Stream Dock 重開後仍能對應。
+- **自動偵測**：每 5 秒更新一次所有按鈕的狀態，外部（例如 Windows 音量混音器）改變靜音也會反映在按鈕上。
+- **支援管理員權限程式**：以系統管理員身分執行的遊戲（如崩壞3rd）也能取得圖示並控制。
+- **Event Logger**（實驗功能）：另一個按鈕動作，在設定介面中顯示程式啟動／結束事件。
 
-### 🖼️ 動態圖示顯示
-- 自動提取並顯示所選應用程式的圖示（最高 256x256 → 縮放至 144x144）
-- **靜音狀態**：圖示轉為灰階
-- **未靜音狀態**：顯示彩色圖示
-- 支援管理員權限執行的程式（如遊戲）
+## 使用方式
 
-### 💾 持久化設定
-- 儲存程式名稱（而非 PID），確保程式重啟後設定仍有效
-- **快取圖示 Base64**（彩色 + 灰階兩個版本）
-- 重新開啟 Stream Dock 時自動偵測程式是否執行中
-- 若程式未執行，顯示灰階快取圖示 + "Not Running" 標題
+1. 將「App Volume Control」動作拖到 Stream Dock 按鈕上。
+2. 讓要控制的程式先播放一點聲音（程式需建立音訊工作階段才會出現在清單中）。
+3. 在設定介面的 **Application** 下拉選單選擇程式；清單沒有出現時，按旁邊的重新整理按鈕。
+4. 之後按下按鈕即可切換該程式的靜音。
 
-## 技術架構
+## 運作方式
 
 ```
+Stream Dock ──WebSocket──▶ plugin/index.js (Node.js)
+                              │
+                              │ stdin/stdout，每行一個 JSON
+                              ▼
+                         AudioControl.ps1 -Command serve （常駐）
+                              │
+                              ▼
+                         C#：Windows Core Audio (WASAPI)、Shell32 圖示 API
+```
+
+- **常駐 worker**：外掛啟動時開一個 PowerShell（`AudioControl.ps1 -Command serve`），內嵌的 C# 只編譯一次，之後所有操作（查狀態、切換靜音、取圖示、列清單）都透過同一個程序處理，每次請求約數十毫秒。
+- **單一輪詢**：不論有幾個按鈕，全域只有一個計時器。每 5 秒送出一次 `status`，一次查完所有按鈕對應的程式；上一輪還沒回來就跳過這一輪。只有狀態改變時才更新按鈕圖示。
+- **自動復原**：worker 意外結束時自動重啟，間隔從 1 秒開始加倍，最多 30 秒；每個請求 15 秒逾時。Node 結束時 stdin 關閉，worker 也會跟著結束。
+- **圖示快取**：第一次看到程式時取得彩色、灰階、暗色三種圖示，存進按鈕設定，之後切換狀態直接使用快取，不再重新擷取。
+
+### 專案結構
+
+```
+├── manifest.json
 ├── plugin/
-│   ├── index.js              # Node.js 後端邏輯
+│   ├── index.js              # 外掛主邏輯：按鈕事件、輪詢、圖示快取
+│   ├── audioWorker.js        # 常駐 PowerShell worker 的管理（請求／逾時／重啟）
+│   ├── autofile.js           # 建置後安裝到 Stream Dock 的腳本
+│   ├── utils/plugin.js       # Stream Dock SDK 包裝、log4js 設定
 │   └── scripts/
-│       └── AudioControl.ps1  # PowerShell + C# 音訊控制腳本
-└── propertyInspector/
-    └── demo/
-        ├── index.html        # 設定介面
-        └── index.js          # 設定介面邏輯
+│       └── AudioControl.ps1  # PowerShell + 內嵌 C# 音訊控制
+├── propertyInspector/
+│   ├── demo/                 # App Volume Control 的設定介面
+│   └── eventlogger/          # Event Logger 的設定介面
+└── static/                   # 圖示資源
 ```
 
-### AudioControl.ps1 指令
+## AudioControl.ps1
 
-| 指令 | 參數 | 說明 |
-|------|------|------|
-| `list` | - | 列出所有正在播放音訊的應用程式 |
-| `toggle` | `-TargetPid <PID>` | 切換靜音狀態，回傳新狀態 (True/False) |
-| `getmute` | `-TargetPid <PID>` | 查詢靜音狀態 (True/False) |
-| `geticon` | `-TargetPid <PID> [-Grayscale]` | 取得圖示 Base64 PNG |
+### 常駐模式（外掛使用）
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File AudioControl.ps1 -Command serve
+```
+
+啟動完成後先輸出 `{"id":0,"ok":true,"result":"ready"}`，之後每讀到一行 JSON 請求就回覆一行 JSON：
+
+```
+→ {"id":1,"cmd":"status","names":["BH3","javaw"]}
+← {"id":1,"ok":true,"result":{"BH3":{"pid":12345,"muted":false},"javaw":{"pid":-1,"muted":false}}}
+
+→ {"id":2,"cmd":"bogus"}
+← {"id":2,"ok":false,"error":"unknown command: bogus"}
+```
+
+| `cmd` | 參數 | 回傳 |
+|-------|------|------|
+| `status` | `names`：程式名稱陣列 | `{名稱: {pid, muted}}`；沒有音訊工作階段的程式 `pid` 為 `-1` |
+| `list` | - | 正在使用音訊的程式陣列 `[{pid, name, title, peak}]` |
+| `getpid` | `name` | PID，找不到為 `-1` |
+| `getmute` | `pid` | `true` / `false` |
+| `toggle` | `pid` | 切換後的靜音狀態 |
+| `geticon` | `pid`、`grayscale`、`dimmed` | `data:image/png;base64,...`，失敗為空字串 |
+| `ping` | - | `"pong"` |
+
+### 單次指令（除錯用）
+
+不需要啟動外掛，直接在終端機執行即可確認 C# 部分是否正常：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File AudioControl.ps1 -Command status -ProcessName "BH3,javaw"
+```
+
+| `-Command` | 參數 | 說明 |
+|------------|------|------|
+| `list` | - | 列出所有正在使用音訊的程式（JSON） |
+| `status` | `-ProcessName "a,b,c"` | 一次查詢多個程式的 PID 與靜音狀態（JSON） |
 | `getpid` | `-ProcessName <名稱>` | 依程式名稱查找 PID |
+| `getmute` | `-TargetPid <PID>` | 查詢靜音狀態（True/False） |
+| `toggle` | `-TargetPid <PID>` | 切換靜音，回傳新狀態（True/False） |
+| `geticon` | `-TargetPid <PID> [-Grayscale] [-Dimmed]` | 取得圖示 Base64 PNG |
 
-### 儲存的設定項目
+> 程式名稱是不含 `.exe` 的進程名稱（例如 `BH3`、`GenshinImpact`），不分大小寫。
+
+## 按鈕設定項目
 
 | 設定項 | 說明 |
 |--------|------|
-| `selectedAppPid` | 上次選擇的 PID（向後相容） |
+| `selectedProcessName` | 程式名稱，用於跨重啟查找 PID |
 | `selectedAppName` | 顯示名稱 |
-| `selectedProcessName` | 程式名稱（用於跨重啟查找） |
-| `cachedIconBase64` | 快取的彩色圖示 |
-| `cachedIconGrayscale` | 快取的灰階圖示 |
+| `selectedAppPid` | 上次選擇時的 PID（向後相容） |
+| `cachedIconBase64` | 彩色圖示快取 |
+| `cachedIconGrayscale` | 灰階圖示快取（已靜音） |
+| `cachedIconDimmed` | 暗色圖示快取（未執行） |
 
-## 使用的 API
-
-- **Windows Core Audio (WASAPI)** - 音訊會話管理
-- **Shell32 IImageList** - 高解析度圖示提取（Jumbo 256x256）
-- **QueryFullProcessImageName** - 取得管理員程式路徑
-
-## 建置
+## 建置與安裝
 
 ```bash
 cd plugin
+npm install        # 第一次建置前
 npm run build
 ```
+
+`npm run build` 會用 [ncc](https://github.com/vercel/ncc) 將 `index.js` 打包到 `plugin/build/`（`AudioControl.ps1` 會被當成資源一起複製），接著執行 `autofile.js` 安裝到：
+
+```
+%APPDATA%\HotSpot\StreamDock\plugins\com.mirabox.streamdock.appvolume.sdPlugin
+```
+
+> ⚠️ `autofile.js` 會**先刪除整個已安裝的外掛資料夾**（包含 `log/`）再複製新版，不會備份。需要保留舊版時請先自行複製一份，且備份不要放在 `plugins` 資料夾內，以免 Stream Dock 載入兩份相同 UUID 的外掛。
+
+安裝後，在 Stream Dock 重新啟動外掛（或重開 Stream Dock）即可載入新版。
+
+## 除錯
+
+- **外掛日誌**：`%APPDATA%\HotSpot\StreamDock\plugins\com.mirabox.streamdock.appvolume.sdPlugin\log\<年.月.日>.log`
+- **Stream Dock 日誌**：`%APPDATA%\HotSpot\StreamDock\logs\`（外掛崩潰時會出現 `restartPlugin`）
+- **確認 worker 正在執行**：工作管理員或下列指令應只看到一個 `-Command serve` 的 PowerShell：
+  ```powershell
+  Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" | Where-Object CommandLine -match 'AudioControl.*serve'
+  ```
+- **設定介面**的 Debug Log 區塊會顯示 Property Inspector 端的訊息。
+
+## 使用的 API
+
+- **Windows Core Audio (WASAPI)**：`IAudioSessionManager2`、`ISimpleAudioVolume` 等，列舉音訊工作階段與控制靜音
+- **Shell32 `IImageList`**：擷取 Jumbo（256×256）圖示
+- **`QueryFullProcessImageName`**：取得以管理員權限執行的程式路徑
 
 ---
 
@@ -118,7 +196,7 @@ npm run build
 
 ### 4. 灰階圖示轉換
 
-**功能**：靜音或程式未執行時顯示灰階圖示
+**功能**：靜音或程式未執行時顯示灰階／暗色圖示
 
 **問題**：
 - .NET 沒有直接的灰階轉換方法
@@ -126,6 +204,7 @@ npm run build
 **解決**：
 - 使用 `System.Drawing.Imaging.ColorMatrix` 進行 RGB → Grayscale 轉換
 - 套用標準亮度權重：R×0.3 + G×0.59 + B×0.11
+- 暗色版本（未執行）在灰階權重上再乘以 0.35 降低亮度
 
 ---
 
@@ -176,6 +255,23 @@ function saveSettings(context, newSettings) {
 - 仔細查看 SDK 原始碼確認各 API 的正確簽名
 - Property Inspector 使用原生 DOM API 而非 jQuery 語法
 - WebSocket 相關操作使用 `$websocket` 物件的方法
+
+---
+
+### 8. 輪詢造成每 5 秒的 CPU 尖峰
+
+**功能**：定時偵測程式是否執行中與靜音狀態
+
+**問題**：
+- 原本每個按鈕各自用 `setInterval` 每 5 秒 `exec` 一個新的 PowerShell，而且程式執行中時還要再呼叫一次 `getmute`
+- 每次都要啟動 PowerShell 並用 `Add-Type` 重新編譯約 600 行 C#，一次約 2～2.5 秒 CPU
+- 4 個按鈕時，整台 CPU（16 執行緒）每 5 秒衝到 50～60%
+
+**解決**：
+- `AudioControl.ps1` 新增 `serve` 模式：C# 只編譯一次，常駐並透過 stdin/stdout 處理請求
+- 新增 `status` 指令，一次列舉音訊工作階段就查完所有程式
+- Node 端改為全域單一計時器，上一輪未完成時跳過
+- 結果：每次查詢約 50 毫秒，不再產生新的 PowerShell 程序，CPU 尖峰消失
 
 ---
 
