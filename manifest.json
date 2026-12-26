@@ -47,17 +47,12 @@
   "Name": "App Volume Control",
   "Icon": "static/App-logo.png",
   "CodePathWin": "plugin/index.js",
-  "CodePathMac": "plugin/index.js",
   "Description": "Control Windows application audio volume and mute state",
   "Category": "Audio",
   "CategoryIcon": "static/App-logo.png",
-  "Version": "1.0.0",
+  "Version": "1.1.0",
   "URL": "https://mirabox.key123.vip/home",
   "OS": [
-    {
-      "Platform": "mac",
-      "MinimumVersion": "10.11"
-    },
     {
       "Platform": "windows",
       "MinimumVersion": "7"
@@ -80,13 +75,6 @@
       "Code.exe",
       "spotify.exe",
       "discord.exe"
-    ],
-    "mac": [
-      "com.apple.Notes",
-      "com.apple.Calculator",
-      "com.apple.Safari",
-      "com.google.Chrome",
-      "com.spotify.client"
     ]
   },
   "Nodejs": {

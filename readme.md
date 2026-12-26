@@ -4,7 +4,7 @@ Stream Dock 外掛程式：一鍵切換個別 Windows 應用程式（遊戲、�
 
 ## 功能
 
-- **一鍵靜音**：按下按鈕切換所選程式的靜音狀態，不影響其他程式的聲音。
+- **一鍵靜音**：按下按鈕切換所選程式的靜音狀態，不影響其他程式的聲音。程式有多個音訊工作階段時，會一起靜音或一起恢復。
 - **圖示即狀態**：按鈕顯示程式的圖示，未靜音為彩色、已靜音為灰階、未執行為暗色。
   - 優先使用 exe 的高解析度圖示（256×256 縮放至 144×144）。
   - exe 沒有大圖示時，改用程式視窗上的圖示（例如在 `javaw.exe` 裡執行的 Minecraft 會顯示草方塊，而不是 Java 圖示）；小圖示會放大填滿按鈕，像素風圖示保持銳利。
@@ -12,7 +12,7 @@ Stream Dock 外掛程式：一鍵切換個別 Windows 應用程式（遊戲、�
 - **自動偵測**：每 2 秒更新一次所有按鈕的狀態。按下按鈕立即生效；從外部（例如 Windows 音量混音器）改變靜音，約 2 秒內反映在按鈕上。
 - **低資源占用**：不論有幾個按鈕，背景只有一個常駐的 PowerShell 程序，每次查詢約 50 毫秒，閒置時幾乎不占用 CPU。
 - **支援管理員權限程式**：以系統管理員身分執行的遊戲（如崩壞3rd）也能取得圖示並控制。
-- **Event Logger**（實驗功能）：另一個按鈕動作，在設定介面中顯示程式啟動／結束事件。
+- **Event Logger**（實驗功能）：另一個按鈕動作，在設定介面中顯示程式啟動／結束事件。只會收到 `manifest.json` 的 `ApplicationsToMonitor` 所列程式的事件（目前是記事本、瀏覽器、Spotify、Discord 等 12 個，不含遊戲）。
 
 ## 使用方式
 
@@ -143,6 +143,14 @@ npm run build
   ```
 - **設定介面**的 Debug Log 區塊會顯示 Property Inspector 端的訊息。
 
+## 已知限制
+
+- **只看預設播放裝置**：只查詢 Windows 預設播放裝置上的音訊。輸出到其他裝置的程式不會出現在清單中，按鈕會顯示未執行。
+- **「執行中」是指「有音訊工作階段」**：程式開著但從未發出聲音時，不會出現在清單中，按鈕也會顯示未執行。
+- **同名程式只控制一個**：有多個同名程序時（例如瀏覽器），只會控制第一個找到、有音訊工作階段的那個程序。
+- **多個工作階段視為一體**：同一個程序的所有工作階段都靜音時，才算「已靜音」；按下按鈕時，只要有任何一個沒靜音就全部靜音，否則全部恢復。
+- **僅支援 Windows**：依賴 PowerShell 與 Windows API。
+
 ## 使用的 API
 
 - **Windows Core Audio (WASAPI)**：`IAudioSessionManager2`、`ISimpleAudioVolume` 等，列舉音訊工作階段與控制靜音
@@ -162,7 +170,7 @@ npm run build
 - 介面查詢失敗，無法取得 `IAudioSessionManager2`
 
 **解決**：
-- 所有 COM 介面需加上 `[ComImport]`、`[Guid]`、`[InterfaceType]` 屬性
+- 介面加上 `[Guid]`、`[InterfaceType(InterfaceIsIUnknown)]`；需要從 COM 物件轉型取得的介面（如 `IAudioSessionControl2`、`IAudioSessionManager2`）另外加上 `[ComImport]`
 - COM 方法需加 `[PreserveSig]` 屬性，回傳值用 `int` (HRESULT)
 - 指標參數使用 `IntPtr` 而非直接型別
 - 子介面需用 `new` 關鍵字重新宣告繼承的方法
@@ -193,8 +201,8 @@ npm run build
 
 **解決**：
 - 使用 Shell32 的 `IImageList` API 取得 Jumbo icon（256x256 像素）
-- P/Invoke 呼叫 `SHGetFileInfo` + `SHGetImageList` + `ImageList_GetIcon`
-- 縮放至 144x144 時使用 `InterpolationMode.HighQualityBicubic`
+- P/Invoke 呼叫 `SHGetFileInfo` 取得系統圖示索引，再用 `SHGetImageList(SHIL_JUMBO)` 取得 `IImageList` COM 介面，以 `IImageList.GetIcon` 取出圖示；沒有 Jumbo 時退回 `SHIL_EXTRALARGE`（48×48）
+- 縮放至 144x144 時使用 `InterpolationMode.HighQualityBicubic`（32px 以下的小圖示見第 9 點）
 
 ---
 
@@ -236,7 +244,7 @@ npm run build
 
 **解決**：
 - 實作 `saveSettings()` 輔助函數
-- 維護 `contextSettings` 快取，儲存前先合併新舊設定：
+- 維護 `contextSettings` 快取，儲存前先合併新舊設定（簡化版，實際程式碼還會在儲存圖示快取時寫入 `iconCacheVersion`）：
 ```javascript
 function saveSettings(context, newSettings) {
     const merged = { ...contextSettings[context], ...newSettings };
@@ -292,6 +300,22 @@ function saveSettings(context, newSettings) {
 - exe 沒有大圖示時，讀取程式主視窗的圖示（`WM_GETICON`，用 `SendMessageTimeout` 避免卡在沒回應的視窗）；與 exe 圖示看起來不同時改用視窗圖示
 - 32px 以下的圖示以整數倍、最近鄰放大並置中，像素風圖示不會糊掉
 - 按鈕設定加上 `iconCacheVersion`，讓已快取的舊圖示自動重新擷取
+
+---
+
+### 10. 多個音訊工作階段的靜音狀態不一致
+
+**功能**：按下按鈕時，讓整個程式靜音或恢復
+
+**問題**：
+- 一個程式可以有多個音訊工作階段（例如不同的音訊串流）
+- 原本查詢靜音狀態只看**第一個**工作階段，切換時卻把**每個**工作階段各自反轉
+- 若原本一個靜音、一個沒有，切換後仍然一個靜音、一個沒有；按鈕顯示「已靜音」時，程式其實還有聲音
+
+**解決**：
+- 統一規則：所有工作階段都靜音才算「已靜音」
+- 切換時，只要有任何一個工作階段沒靜音，就全部靜音；否則全部恢復
+- 查詢（`getmute`、`status`）與切換（`toggle`）共用同一個列舉函式 `VisitPidSessions`，規則不會再分歧
 
 ---
 
