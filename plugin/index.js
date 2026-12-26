@@ -1,14 +1,20 @@
 const { Plugins, Actions, log, EventEmitter } = require('./utils/plugin');
-const { exec } = require('child_process');
 const path = require('path');
+const { AudioWorker } = require('./audioWorker');
 
 const plugin = new Plugins('appvolume');
 const scriptPath = path.join(__dirname, 'scripts', 'AudioControl.ps1');
 
-// Store mute state, settings, and polling timers per context
+// One long-running PowerShell process serves every audio request
+const worker = new AudioWorker(scriptPath, log);
+worker.start();
+
+// Store mute state and settings per context
 const muteStates = {};
 const contextSettings = {};
-const pollingTimers = {};  // Store polling timers for cleanup
+const pollingContexts = new Set();  // control buttons currently on screen
+let pollingTimer = null;
+let pollInFlight = false;
 
 const POLLING_INTERVAL = 5000;  // 5 seconds
 
@@ -144,23 +150,11 @@ plugin.control = new Actions({
     sendToPlugin({ payload, context }) {
         log.info('sendToPlugin received:', payload);
         if (payload.event === 'getAppList') {
-            const command = `powershell -ExecutionPolicy Bypass -File "${scriptPath}" -Command list`;
-            log.info('Executing command:', command);
-            exec(command, { encoding: 'utf8' }, (error, stdout, stderr) => {
-                if (error) {
-                    log.error(`getAppList error: ${error}`);
-                    log.error(`stderr: ${stderr}`);
-                    return;
-                }
-                log.info(`getAppList stdout raw: ${stdout}`);
-                try {
-                    const appList = JSON.parse(stdout);
-                    log.info('Parsed appList:', appList);
-                    plugin.sendToPropertyInspector({ event: 'appList', data: appList });
-                } catch (e) {
-                    log.error('Failed to parse app list JSON', e);
-                    log.error('Raw stdout was:', stdout);
-                }
+            worker.call('list').then((appList) => {
+                log.info('Got appList:', appList);
+                plugin.sendToPropertyInspector({ event: 'appList', data: appList });
+            }).catch((error) => {
+                log.error(`getAppList error: ${error}`);
             });
         }
     },
@@ -176,21 +170,16 @@ plugin.control = new Actions({
 
         if (processName) {
             // Get current PID by process name, then toggle
-            const command = `powershell -ExecutionPolicy Bypass -File "${scriptPath}" -Command getpid -ProcessName "${processName}"`;
-            exec(command, { encoding: 'utf8' }, (error, stdout, stderr) => {
-                if (error) {
-                    log.error(`getpid error: ${error}`);
-                    showNotRunning(context, settings);
-                    return;
-                }
-
-                const currentPid = parseInt(stdout.trim());
+            worker.call('getpid', { name: processName }).then((currentPid) => {
                 if (currentPid > 0) {
                     toggleMuteWithPid(context, currentPid);
                 } else {
                     log.info(`Process ${processName} is not running`);
                     showNotRunning(context, settings);
                 }
+            }).catch((error) => {
+                log.error(`getpid error: ${error}`);
+                showNotRunning(context, settings);
             });
         } else {
             plugin.setTitle(context, "No App");
@@ -200,89 +189,82 @@ plugin.control = new Actions({
     dialRotate({ context, payload }) { }
 });
 
-// Start polling for app status
+// Add a button to the shared poll. A single timer serves every button.
 function startPolling(context) {
-    // Clear any existing timer
-    stopPolling(context);
-
-    log.info(`Starting 5-second polling for context: ${context}`);
-
-    pollingTimers[context] = setInterval(() => {
-        pollAppStatus(context);
-    }, POLLING_INTERVAL);
+    pollingContexts.add(context);
+    if (!pollingTimer) {
+        log.info(`Starting shared ${POLLING_INTERVAL} ms polling`);
+        pollingTimer = setInterval(pollAllStatus, POLLING_INTERVAL);
+    }
 }
 
-// Stop polling for app status
+// Remove a button from the shared poll; stop the timer when none are left.
 function stopPolling(context) {
-    if (pollingTimers[context]) {
-        log.info(`Stopping polling for context: ${context}`);
-        clearInterval(pollingTimers[context]);
-        delete pollingTimers[context];
+    pollingContexts.delete(context);
+    if (pollingTimer && pollingContexts.size === 0) {
+        log.info('Stopping shared polling');
+        clearInterval(pollingTimer);
+        pollingTimer = null;
     }
 }
 
-// Poll app status and update icon
-function pollAppStatus(context) {
-    const settings = contextSettings[context];
-    if (!settings || !settings.selectedProcessName) {
-        return;
+// One worker request covers every visible button.
+function pollAllStatus() {
+    if (pollInFlight) return;  // previous poll still running: skip this tick
+
+    const names = new Set();
+    for (const context of pollingContexts) {
+        const name = contextSettings[context]?.selectedProcessName;
+        if (name) names.add(name);
     }
+    if (names.size === 0) return;
 
-    const processName = settings.selectedProcessName;
-    log.info(`Polling status for: ${processName}`);
+    pollInFlight = true;
+    worker.call('status', { names: [...names] }).then((status) => {
+        for (const context of pollingContexts) {
+            const settings = contextSettings[context];
+            const name = settings?.selectedProcessName;
+            if (!name) continue;
 
-    const command = `powershell -ExecutionPolicy Bypass -File "${scriptPath}" -Command getpid -ProcessName "${processName}"`;
-
-    exec(command, { encoding: 'utf8' }, (error, stdout, stderr) => {
-        if (error) {
-            // App not running
-            handleAppNotRunning(context, settings);
-            return;
+            // Process names are matched case-insensitively by the worker
+            const key = Object.keys(status).find((k) => k.toLowerCase() === name.toLowerCase());
+            const entry = key ? status[key] : null;
+            if (entry && entry.pid > 0) {
+                handleAppRunning(context, entry.pid, entry.muted, settings);
+            } else {
+                handleAppNotRunning(context, settings);
+            }
         }
-
-        const pid = parseInt(stdout.trim());
-        if (pid > 0) {
-            // App is running - check mute status
-            handleAppRunning(context, pid, settings);
-        } else {
-            // App not running
-            handleAppNotRunning(context, settings);
-        }
+    }).catch((error) => {
+        // Worker restarting or timed out: keep the current icons, try next tick
+        log.error(`poll error: ${error}`);
+    }).finally(() => {
+        pollInFlight = false;
     });
 }
 
 // Handle when app is running
-function handleAppRunning(context, pid, settings) {
-    const command = `powershell -ExecutionPolicy Bypass -File "${scriptPath}" -Command getmute -TargetPid ${pid}`;
+function handleAppRunning(context, pid, isMuted, settings) {
+    const previousMuted = muteStates[context];
 
-    exec(command, { encoding: 'utf8' }, (error, stdout, stderr) => {
-        if (error) {
-            handleAppNotRunning(context, settings);
-            return;
+    // Only update if state changed
+    if (previousMuted !== isMuted || previousMuted === undefined) {
+        log.info(`Status changed for ${settings.selectedProcessName}: muted=${isMuted}`);
+        muteStates[context] = isMuted;
+
+        // Clear "Not Running" title
+        plugin.setTitle(context, "");
+
+        // Update icon based on mute status
+        if (isMuted && settings.cachedIconGrayscale) {
+            plugin.setImage(context, settings.cachedIconGrayscale);
+        } else if (!isMuted && settings.cachedIconBase64) {
+            plugin.setImage(context, settings.cachedIconBase64);
+        } else {
+            // Need to fetch icon
+            fetchAndSetIcon(context, pid, isMuted, true);
         }
-
-        const isMuted = stdout.trim().toLowerCase() === 'true';
-        const previousMuted = muteStates[context];
-
-        // Only update if state changed
-        if (previousMuted !== isMuted || previousMuted === undefined) {
-            log.info(`Status changed for ${settings.selectedProcessName}: muted=${isMuted}`);
-            muteStates[context] = isMuted;
-
-            // Clear "Not Running" title
-            plugin.setTitle(context, "");
-
-            // Update icon based on mute status
-            if (isMuted && settings.cachedIconGrayscale) {
-                plugin.setImage(context, settings.cachedIconGrayscale);
-            } else if (!isMuted && settings.cachedIconBase64) {
-                plugin.setImage(context, settings.cachedIconBase64);
-            } else {
-                // Need to fetch icon
-                fetchAndSetIcon(context, pid, isMuted, true);
-            }
-        }
-    });
+    }
 }
 
 // Handle when app is not running
@@ -321,17 +303,8 @@ function showNotRunning(context, settings) {
 
 // Toggle mute using a specific PID
 function toggleMuteWithPid(context, pid) {
-    const command = `powershell -ExecutionPolicy Bypass -File "${scriptPath}" -Command toggle -TargetPid ${pid}`;
-    exec(command, { encoding: 'utf8' }, (error, stdout, stderr) => {
-        if (error) {
-            log.error(`toggle mute error: ${error}`);
-            plugin.setTitle(context, "Error");
-            return;
-        }
-
-        // Parse mute status from output (True/False)
-        const isMuted = stdout.trim().toLowerCase() === 'true';
-        log.info(`Toggle output: ${stdout}, isMuted: ${isMuted}`);
+    worker.call('toggle', { pid }).then((isMuted) => {
+        log.info(`Toggle result for PID ${pid}: isMuted=${isMuted}`);
 
         // Store mute state
         muteStates[context] = isMuted;
@@ -341,6 +314,9 @@ function toggleMuteWithPid(context, pid) {
 
         // Update icon based on mute status (and cache it)
         fetchAndSetIcon(context, pid, isMuted, true);
+    }).catch((error) => {
+        log.error(`toggle mute error: ${error}`);
+        plugin.setTitle(context, "Error");
     });
 }
 
@@ -350,16 +326,7 @@ function findPidAndUpdateIcon(context, settings) {
     if (!processName) return;
 
     log.info(`Finding PID for process: ${processName}`);
-    const command = `powershell -ExecutionPolicy Bypass -File "${scriptPath}" -Command getpid -ProcessName "${processName}"`;
-
-    exec(command, { encoding: 'utf8' }, (error, stdout, stderr) => {
-        if (error) {
-            log.error(`getpid error: ${error}`);
-            showNotRunning(context, settings);
-            return;
-        }
-
-        const pid = parseInt(stdout.trim());
+    worker.call('getpid', { name: processName }).then((pid) => {
         if (pid > 0) {
             log.info(`Found PID ${pid} for process ${processName}`);
             checkMuteAndUpdateIcon(context, pid, settings);
@@ -367,6 +334,9 @@ function findPidAndUpdateIcon(context, settings) {
             log.info(`Process ${processName} is not running (pid: ${pid})`);
             showNotRunning(context, settings);
         }
+    }).catch((error) => {
+        log.error(`getpid error: ${error}`);
+        showNotRunning(context, settings);
     });
 }
 
@@ -375,17 +345,7 @@ function checkMuteAndUpdateIcon(context, pid, settings) {
     if (!pid) return;
 
     log.info(`Checking mute status for PID ${pid}`);
-    const command = `powershell -ExecutionPolicy Bypass -File "${scriptPath}" -Command getmute -TargetPid ${pid}`;
-
-    exec(command, { encoding: 'utf8' }, (error, stdout, stderr) => {
-        if (error) {
-            log.error(`getmute error: ${error}`);
-            // App might not be running
-            showNotRunning(context, settings);
-            return;
-        }
-
-        const isMuted = stdout.trim().toLowerCase() === 'true';
+    worker.call('getmute', { pid }).then((isMuted) => {
         log.info(`Mute status for PID ${pid}: ${isMuted}`);
 
         // Store mute state
@@ -396,6 +356,17 @@ function checkMuteAndUpdateIcon(context, pid, settings) {
 
         // Fetch and set icon based on mute status, save to settings
         fetchAndSetIcon(context, pid, isMuted, true);
+    }).catch((error) => {
+        log.error(`getmute error: ${error}`);
+        // App might not be running
+        showNotRunning(context, settings);
+    });
+}
+
+// Ask the worker for an icon; resolves to a data URL, or null if none.
+function getIcon(pid, { grayscale = false, dimmed = false } = {}) {
+    return worker.call('geticon', { pid, grayscale, dimmed }).then((iconData) => {
+        return (typeof iconData === 'string' && iconData.startsWith('data:image/png;base64,')) ? iconData : null;
     });
 }
 
@@ -405,88 +376,63 @@ function fetchAndSetIcon(context, pid, grayscale = false, saveToSettings = false
 
     log.info(`Fetching icon for PID ${pid}, grayscale: ${grayscale}, saveToSettings: ${saveToSettings}`);
 
-    // Fetch the appropriate version
-    let command = `powershell -ExecutionPolicy Bypass -File "${scriptPath}" -Command geticon -TargetPid ${pid}`;
-    if (grayscale) {
-        command += ' -Grayscale';
-    }
-
-    exec(command, { encoding: 'utf8', maxBuffer: 1024 * 1024 * 5 }, (error, stdout, stderr) => {
-        if (error) {
-            log.error(`geticon error: ${error}`);
+    getIcon(pid, { grayscale }).then((iconData) => {
+        if (!iconData) {
+            log.info(`No icon returned for PID ${pid}`);
             return;
         }
+        log.info(`Got icon for PID ${pid}, length: ${iconData.length}, grayscale: ${grayscale}`);
 
-        const iconData = stdout.trim();
-        if (iconData && iconData.startsWith('data:image/png;base64,')) {
-            log.info(`Got icon for PID ${pid}, length: ${iconData.length}, grayscale: ${grayscale}`);
+        // Display the icon
+        plugin.setImage(context, iconData);
 
-            // Display the icon
-            plugin.setImage(context, iconData);
-
-            // Cache both versions if saveToSettings is true
-            if (saveToSettings) {
-                if (grayscale) {
-                    // We got grayscale, save it and also fetch color for caching
-                    log.info('Saving grayscale icon to settings');
-                    saveSettings(context, { cachedIconGrayscale: iconData });
-                    fetchColorForCache(context, pid);
-                } else {
-                    // We got color, save it and also fetch grayscale for caching
-                    log.info('Saving color icon to settings');
-                    saveSettings(context, { cachedIconBase64: iconData });
-                    fetchGrayscaleForCache(context, pid);
-                }
+        // Cache both versions if saveToSettings is true
+        if (saveToSettings) {
+            if (grayscale) {
+                // We got grayscale, save it and also fetch color for caching
+                log.info('Saving grayscale icon to settings');
+                saveSettings(context, { cachedIconGrayscale: iconData });
+                fetchColorForCache(context, pid);
+            } else {
+                // We got color, save it and also fetch grayscale for caching
+                log.info('Saving color icon to settings');
+                saveSettings(context, { cachedIconBase64: iconData });
+                fetchGrayscaleForCache(context, pid);
             }
-        } else {
-            log.info(`No icon returned for PID ${pid}`);
         }
+    }).catch((error) => {
+        log.error(`geticon error: ${error}`);
     });
 }
 
 // Fetch color icon for caching (don't display it)
 function fetchColorForCache(context, pid) {
-    const command = `powershell -ExecutionPolicy Bypass -File "${scriptPath}" -Command geticon -TargetPid ${pid}`;
-
-    exec(command, { encoding: 'utf8', maxBuffer: 1024 * 1024 * 5 }, (error, stdout, stderr) => {
-        if (error) return;
-
-        const iconData = stdout.trim();
-        if (iconData && iconData.startsWith('data:image/png;base64,')) {
+    getIcon(pid).then((iconData) => {
+        if (iconData) {
             log.info('Caching color icon');
             saveSettings(context, { cachedIconBase64: iconData });
         }
-    });
+    }).catch(() => { });
 }
 
 // Fetch grayscale icon for caching (don't display it)
 function fetchGrayscaleForCache(context, pid) {
-    const command = `powershell -ExecutionPolicy Bypass -File "${scriptPath}" -Command geticon -TargetPid ${pid} -Grayscale`;
-
-    exec(command, { encoding: 'utf8', maxBuffer: 1024 * 1024 * 5 }, (error, stdout, stderr) => {
-        if (error) return;
-
-        const iconData = stdout.trim();
-        if (iconData && iconData.startsWith('data:image/png;base64,')) {
+    getIcon(pid, { grayscale: true }).then((iconData) => {
+        if (iconData) {
             log.info('Caching grayscale icon');
             saveSettings(context, { cachedIconGrayscale: iconData });
             // Also cache dimmed version for "not running" state
             fetchDimmedForCache(context, pid);
         }
-    });
+    }).catch(() => { });
 }
 
 // Fetch dimmed icon for caching (dark grayscale for "not running" state)
 function fetchDimmedForCache(context, pid) {
-    const command = `powershell -ExecutionPolicy Bypass -File "${scriptPath}" -Command geticon -TargetPid ${pid} -Dimmed`;
-
-    exec(command, { encoding: 'utf8', maxBuffer: 1024 * 1024 * 5 }, (error, stdout, stderr) => {
-        if (error) return;
-
-        const iconData = stdout.trim();
-        if (iconData && iconData.startsWith('data:image/png;base64,')) {
+    getIcon(pid, { dimmed: true }).then((iconData) => {
+        if (iconData) {
             log.info('Caching dimmed icon');
             saveSettings(context, { cachedIconDimmed: iconData });
         }
-    });
+    }).catch(() => { });
 }

@@ -427,6 +427,91 @@ namespace AudioControl {
             } catch { return -1; }
         }
 
+        // Look up several process names in ONE pass over the audio sessions.
+        // Returns name -> { pid, muted }. Names with no audio session get pid = -1.
+        public static Dictionary<string, object> GetStatus(string[] processNames) {
+            var result = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
+            if (processNames == null) return result;
+            foreach (var n in processNames) {
+                if (string.IsNullOrEmpty(n) || result.ContainsKey(n)) continue;
+                var e = new Dictionary<string, object>();
+                e["pid"] = -1;
+                e["muted"] = false;
+                result[n] = e;
+            }
+            if (result.Count == 0) return result;
+
+            try {
+                var devEnum = new MMDeviceEnumerator() as IMMDeviceEnumerator;
+                if (devEnum == null) return result;
+
+                IMMDevice device;
+                int hr = devEnum.GetDefaultAudioEndpoint(0, 0, out device);
+                if (hr != 0 || device == null) hr = devEnum.GetDefaultAudioEndpoint(0, 1, out device);
+                if (device == null) { Marshal.ReleaseComObject(devEnum); return result; }
+
+                object mgrObj;
+                Guid IID = typeof(IAudioSessionManager2).GUID;
+                hr = device.Activate(ref IID, 0, IntPtr.Zero, out mgrObj);
+                if (hr != 0 || mgrObj == null) {
+                    Marshal.ReleaseComObject(device);
+                    Marshal.ReleaseComObject(devEnum);
+                    return result;
+                }
+
+                var mgr = mgrObj as IAudioSessionManager2;
+                IAudioSessionEnumerator sessions;
+                hr = mgr.GetSessionEnumerator(out sessions);
+                if (hr != 0 || sessions == null) {
+                    Marshal.ReleaseComObject(mgr);
+                    Marshal.ReleaseComObject(device);
+                    Marshal.ReleaseComObject(devEnum);
+                    return result;
+                }
+
+                int count;
+                sessions.GetCount(out count);
+
+                for (int i = 0; i < count; i++) {
+                    IAudioSessionControl ctl;
+                    sessions.GetSession(i, out ctl);
+                    if (ctl == null) continue;
+
+                    var ctl2 = ctl as IAudioSessionControl2;
+                    if (ctl2 != null) {
+                        uint spid;
+                        ctl2.GetProcessId(out spid);
+                        if (spid != 0) {
+                            try {
+                                var proc = System.Diagnostics.Process.GetProcessById((int)spid);
+                                object entryObj;
+                                if (proc != null && result.TryGetValue(proc.ProcessName, out entryObj)) {
+                                    var entry = (Dictionary<string, object>)entryObj;
+                                    // Keep the first session found, same as GetPidByName
+                                    if ((int)entry["pid"] <= 0) {
+                                        entry["pid"] = (int)spid;
+                                        bool muted = false;
+                                        var vol = ctl as ISimpleAudioVolume;
+                                        if (vol != null) vol.GetMute(out muted);
+                                        entry["muted"] = muted;
+                                    }
+                                }
+                            } catch { }
+                        }
+                        Marshal.ReleaseComObject(ctl2);
+                    }
+                    Marshal.ReleaseComObject(ctl);
+                }
+
+                Marshal.ReleaseComObject(sessions);
+                Marshal.ReleaseComObject(mgr);
+                Marshal.ReleaseComObject(device);
+                Marshal.ReleaseComObject(devEnum);
+            } catch { }
+
+            return result;
+        }
+
         public static void ToggleMute(int pid) {
             try {
                 var devEnum = new MMDeviceEnumerator() as IMMDeviceEnumerator;
@@ -667,5 +752,54 @@ elseif ($Command -eq "getpid") {
     if ($ProcessName) {
         $foundPid = [AudioControl.AudioUtils]::GetPidByName($ProcessName)
         Write-Output $foundPid
+    }
+}
+elseif ($Command -eq "status") {
+    # One-shot form of the worker's status command: -ProcessName "a,b,c"
+    $names = @()
+    if ($ProcessName) { $names = $ProcessName.Split(',') | ForEach-Object { $_.Trim() } | Where-Object { $_ } }
+    [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+    Write-Output (ConvertTo-Json ([AudioControl.AudioUtils]::GetStatus([string[]]$names)) -Depth 3 -Compress)
+}
+elseif ($Command -eq "serve") {
+    # Long-running worker: the C# above is compiled once, then requests are
+    # served over stdin/stdout. One JSON object per line in each direction:
+    #   in : {"id":1,"cmd":"status","names":["BH3","javaw"]}
+    #   out: {"id":1,"ok":true,"result":{...}}
+    # The worker exits when stdin closes (the Node plugin exited).
+    $utf8 = New-Object System.Text.UTF8Encoding($false)
+    $stdin = New-Object System.IO.StreamReader([Console]::OpenStandardInput(), $utf8)
+    $stdout = New-Object System.IO.StreamWriter([Console]::OpenStandardOutput(), $utf8)
+    $stdout.AutoFlush = $true
+    $stdout.WriteLine('{"id":0,"ok":true,"result":"ready"}')
+
+    while ($true) {
+        $line = $stdin.ReadLine()
+        if ($null -eq $line) { break }
+        if ($line.Trim() -eq '') { continue }
+
+        $id = $null
+        try {
+            $req = $line | ConvertFrom-Json
+            $id = $req.id
+            $pidArg = [int]$req.pid
+            switch ($req.cmd) {
+                'status'  { $result = [AudioControl.AudioUtils]::GetStatus([string[]]@($req.names)) }
+                'list'    { $result = @([AudioControl.AudioUtils]::GetAudioSessions()) }
+                'getpid'  { $result = [AudioControl.AudioUtils]::GetPidByName([string]$req.name) }
+                'getmute' { $result = [AudioControl.AudioUtils]::GetMuteStatus($pidArg) }
+                'toggle'  {
+                    [AudioControl.AudioUtils]::ToggleMute($pidArg)
+                    $result = [AudioControl.AudioUtils]::GetMuteStatus($pidArg)
+                }
+                'geticon' { $result = [AudioControl.AudioUtils]::GetIconBase64($pidArg, [bool]$req.grayscale, [bool]$req.dimmed) }
+                'ping'    { $result = 'pong' }
+                default   { throw "unknown command: $($req.cmd)" }
+            }
+            $resp = @{ id = $id; ok = $true; result = $result }
+        } catch {
+            $resp = @{ id = $id; ok = $false; error = $_.Exception.Message }
+        }
+        $stdout.WriteLine((ConvertTo-Json $resp -Depth 4 -Compress))
     }
 }
